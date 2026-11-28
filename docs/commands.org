@@ -1076,6 +1076,12 @@ re-registers the project in the global registry
 and reinstalls the skill files and manifest. Like =init=, it does not
 change the =~/.claude/CLAUDE.md= directive. Safe to run repeatedly.
 
+Every command that opens a project's database also runs its pending
+migrations first, saying so on stderr (=Upgraded the database from schema
+v2 to v4.=), so an older crucible keeps working after an upgrade without
+=update=. Run =update= for the rest: settings, =.gitignore=, registry and
+skill.
+
 ** =crucible stats=
 
 Show database statistics.
