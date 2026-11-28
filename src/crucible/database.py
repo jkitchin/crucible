@@ -109,7 +109,7 @@ class DictConnection:
     def close(self):
         self._conn.close()
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -668,8 +668,10 @@ class CrucibleDB:
             self._migrate_v2()
         if current < 3:
             self._migrate_v3()
+        if current < 4:
+            self._migrate_v4()
         # Future migrations:
-        # if current < 4: self._migrate_v4()
+        # if current < 5: self._migrate_v5()
 
     def _migrate_v2(self):
         """v2: Drop peers table (replaced by global registry)."""
@@ -689,6 +691,31 @@ class CrucibleDB:
             self.conn.execute(
                 "INSERT OR IGNORE INTO schema_version (version) VALUES (3)"
             )
+
+    def _migrate_v4(self):
+        """v4: tag_hierarchy, for the taxonomy (see set_tag_hierarchy).
+
+        initialize() has already created the table from SCHEMA_SQL; this
+        records the version, so a v3 database made before the table
+        existed is no longer taken for current.
+        """
+        self.conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (4)"
+        )
+        self.conn.commit()
+
+    def migrate_if_needed(self) -> tuple[int, int] | None:
+        """Bring an older database up to SCHEMA_VERSION.
+
+        Returns (old, new) versions when it migrated, else None: for a
+        current database, a newer one (left alone) or a brand-new empty
+        one (initialize() is for creating those).
+        """
+        current = self._stored_version()
+        if not 0 < current < SCHEMA_VERSION:
+            return None
+        self.initialize()
+        return current, self.schema_version()
 
     def schema_version(self) -> int:
         """Return the current schema version."""

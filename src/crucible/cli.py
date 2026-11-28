@@ -193,7 +193,22 @@ def _os_error_text(exc: OSError, about: Path | None = None) -> str:
 
 
 def get_db(root: Path) -> CrucibleDB:
-    return CrucibleDB(cdir(root) / "crucible.db")
+    """The project's database, migrated first if an older crucible made it.
+
+    Tables new code relies on (tag_hierarchy, say) exist only after a
+    migration, so every command that opens the project's database runs
+    pending ones rather than failing until `crucible update` is run.
+    """
+    db = CrucibleDB(cdir(root) / "crucible.db")
+    try:
+        migrated = db.migrate_if_needed()
+    except Exception:
+        db.close()
+        raise
+    if migrated:
+        click.echo(f"Upgraded the database from schema v{migrated[0]} to "
+                   f"v{migrated[1]}.", err=True)
+    return db
 
 
 def _auto_rebuild_db(root: Path, announce: bool = True):
@@ -6759,8 +6774,9 @@ def update():
     root = get_root()
     click.echo("Updating crucible...")
 
-    # 1. Database migrations
-    db = get_db(root)
+    # 1. Database migrations (opened directly: get_db would migrate it
+    # before the old version could be reported)
+    db = CrucibleDB(cdir(root) / "crucible.db")
     old_version = db.schema_version()
     db.initialize()  # runs _migrate() internally
     new_version = db.schema_version()

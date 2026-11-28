@@ -22,6 +22,14 @@ committed files: it is rebuilt from the wiki articles,
 =.crucible/references.bib= and =.crucible/taxonomy.org=, and a rebuild
 gives the same database.
 
+The schema is versioned (=schema_version=, now v4: v2 dropped =peers=, v3
+added =article_fts_joined=, v4 =tag_hierarchy=). A command opening a
+project's database migrates an older one first (=get_db=), since new code
+writes to tables an older database lacks; a table added to the schema
+needs a new version, or a database made before it would pass for
+current. Peers searched with =--all= or served over MCP are only read,
+and tolerate missing newer tables, so they are never migrated.
+
 ** Entity Tables
 
 *** sources

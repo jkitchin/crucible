@@ -78,7 +78,7 @@ The wiki is your domain. The user rarely edits it directly. You read sources, yo
 | Show related articles live during a meeting | `crucible listen [--interval S] [--window S] [--lang TAG]` |
 | Interactive knowledge graph | `crucible viz [-o FILE] [--open]` |
 | Install skill + point ~/.claude/CLAUDE.md here | `crucible install` |
-| Apply migrations, refresh skill after upgrading | `crucible update` |
+| Refresh settings, registry and skill after upgrading (migrations also run automatically) | `crucible update` |
 | Remove skill and directive | `crucible uninstall` |
 | Full help | `crucible help all` |
 | Every command and option | `crucible help commands` |

@@ -358,8 +358,9 @@ def test_phrase_with_a_subscript_inside_the_word(phrase_db, q):
 
 def test_migration_after_sync_does_not_reindex_twice(
         tmp_path, registry, monkeypatch):
-    # A v2 database is migrated by sync; a later migration (update, init)
-    # must leave the rows alone, and sync must not count an edit.
+    # A v2 database is migrated when sync opens it; a later migration
+    # (update, init) must leave the rows alone, and sync must not count an
+    # edit.
     monkeypatch.delenv("CRUCIBLE_OLLAMA_URL", raising=False)
     root = _make_project(tmp_path / "kb", monkeypatch, {"c.org": CAPTURE})
     db_path = root / ".crucible" / "crucible.db"
@@ -378,8 +379,8 @@ def test_migration_after_sync_does_not_reindex_twice(
     assert edits == []
     d = CrucibleDB(db_path)
     try:
-        # Sync leaves the v2 index as it is, and searches it as such.
-        assert "joined" not in d.get_article_fts(aid)
+        # Sync migrated the v2 index to the very rows a new database has.
+        assert d.get_article_fts(aid) == row
         assert titles(d.search("CO_2")) == ["Capture"]
         d.initialize()
         assert d.get_article_fts(aid) == row
