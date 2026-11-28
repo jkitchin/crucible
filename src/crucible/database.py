@@ -484,6 +484,22 @@ def filter_ids(conn, filters: SearchFilter | None = None) -> list[int] | None:
 FILTER_SQL = " AND a.id IN (SELECT value FROM json_each(?))"
 
 
+def filtered_rows(conn, filters: SearchFilter, limit: int) -> list[dict]:
+    """The articles a SearchFilter keeps, by title then path, at most limit.
+
+    What a search with filters and no query returns: every article that
+    passes, in a stable order, since there is no query to rank by.
+    """
+    ids = filter_ids(conn, filters)
+    if ids is not None and not ids:
+        return []
+    where = "" if ids is None else "WHERE " + FILTER_SQL[len(" AND "):]
+    params = () if ids is None else (json.dumps(ids),)
+    return [dict(r) for r in conn.execute(
+        f"SELECT a.* FROM articles a {where}"
+        " ORDER BY a.title COLLATE NOCASE, a.path LIMIT ?", (*params, limit))]
+
+
 def fts_rows(conn, query: str, limit: int, tiers: bool = False,
              filters=None) -> list[dict]:
     """Rows of articles matching a raw search query, best first, at most limit.
@@ -771,6 +787,37 @@ class CrucibleDB:
         # only the joined subscripts find: their ranks come from another
         # table and do not compare with the others.
         results.sort(key=lambda x: (x.pop("_fts_tier", 0), x.get("rank", 0)))
+        return results[:limit]
+
+    def filtered(self, filters: SearchFilter, limit: int = 20) -> list[dict]:
+        """Articles passing filters, with no query (see filtered_rows)."""
+        return filtered_rows(self.conn, filters, limit)
+
+    def filtered_all(self, filters: SearchFilter, limit: int = 20,
+                     peers: list[dict] | None = None) -> list[dict]:
+        """filtered() across this crucible and peers, each filtered with its
+        own taxonomy, merged by title then crucible, at most limit."""
+        self.peer_warnings = []
+        results = []
+        for r in filtered_rows(self.conn, filters, limit):
+            r["_crucible"] = "local"
+            results.append(r)
+        for peer in peers or []:
+            peer_db = self._peer_db_or_warn(peer)
+            if not peer_db:
+                continue
+            name = peer["name"]
+
+            def do_filter(conn, _name=name):
+                rows = filtered_rows(conn, filters, limit)
+                for r in rows:
+                    r["_crucible"] = _name
+                return rows
+
+            results.extend(self._query_peer(peer_db, do_filter, name))
+        results.sort(key=lambda r: ((r.get("title") or "").casefold(),
+                                    r["_crucible"] != "local", r["_crucible"],
+                                    r.get("path") or ""))
         return results[:limit]
 
     def concepts_all(self, peers: list[dict] | None = None) -> list[dict]:

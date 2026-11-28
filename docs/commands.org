@@ -363,6 +363,7 @@ Search wiki articles.
 
 #+BEGIN_SRC bash
 crucible search QUERY [OPTIONS]
+crucible search [--tag TAG]... [--type TYPE]... [OPTIONS]
 #+END_SRC
 
 | Option | Description |
@@ -414,6 +415,17 @@ options require all of them (=--tag dft --tag zeolite=); several =--type=
 options allow any of them. With =--all= the filters apply in each
 crucible searched. A tag no local article carries gets a warning on
 stderr, since it is most likely a typo.
+
+With =--tag= or =--type=, QUERY may be left out or empty: the command
+then lists every article the filters keep, by title, up to =--limit=,
+with the same taxonomy expansion and =--exact=. There is nothing to rank,
+so =--mode= and the weights do not apply. With =--all= the lists from
+each crucible are merged by title. A search with neither a query nor a
+filter is an error.
+
+#+BEGIN_SRC bash
+crucible search --tag catalysis --type method --json -n 500
+#+END_SRC
 
 When =.crucible/taxonomy.org= defines a tag hierarchy, a tag also
 matches every tag under it, so =--tag electronic_structure= finds
@@ -820,7 +832,7 @@ the served directories, including through a symbolic link, is refused.
 |------------------+-------------------------------------------------------------|
 | =list_crucibles= | Name, origin, description, counts and top concepts of each  |
 | =overview=       | A crucible's =MANIFEST.md=                                  |
-| =search=         | Ranked articles with snippets (=auto=, =fts=, =semantic=, =hybrid=) |
+| =search=         | Ranked articles with snippets (=auto=, =fts=, =semantic=, =hybrid=); with =tags= or =article_type= and no query, every article they keep, by title |
 | =read_article=   | An article's full org text, with its title, type and status |
 | =list_articles=  | Every article, optionally of one type                       |
 | =list_concepts=  | Concepts with article counts                                |

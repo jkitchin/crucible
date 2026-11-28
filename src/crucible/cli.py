@@ -2275,7 +2275,7 @@ def pull(names, pull_all):
 
 
 @cli.command()
-@click.argument("query")
+@click.argument("query", required=False, default="")
 @click.option("--limit", "-n", default=20, help="Max results")
 @click.option("--all", "search_all", is_flag=True, help="Search all registered crucibles")
 @click.option("--mode", type=click.Choice(["auto", "fts", "semantic", "hybrid"]),
@@ -2311,6 +2311,11 @@ def search(query, limit, search_all, mode, model, url, fts_weight, semantic_weig
     is given. The filters apply before the limit, in every crucible
     searched, each with its own taxonomy.
 
+    With --tag or --type, QUERY may be empty or left out: every article
+    passing the filters is listed, by title, up to --limit (with --all,
+    from every crucible, merged by title). Without a query or a filter,
+    search is an error.
+
     Modes:
       auto      Hybrid if embeddings exist, FTS otherwise (default).
                 Falls back to FTS with a warning if the embedding
@@ -2323,9 +2328,14 @@ def search(query, limit, search_all, mode, model, url, fts_weight, semantic_weig
     """
     from crucible.embeddings import EmbeddingError
 
+    flt = SearchFilter(tags=tags, types=types, exact=exact)
+    listing = not query.strip()
+    if listing and not flt:
+        raise click.UsageError(
+            "Give a QUERY, or --tag/--type to list the articles they select.")
+
     root = get_root()
     db = get_db(root)
-    flt = SearchFilter(tags=tags, types=types, exact=exact)
 
     # Resolve peers from global registry for --all. Every peer left out,
     # whatever the reason, is reported on stderr once the search is done.
@@ -2337,56 +2347,64 @@ def search(query, limit, search_all, mode, model, url, fts_weight, semantic_weig
         peers = []
 
     try:
-        # Keyword search never touches the embeddings table: initialize()
-        # creates or migrates it, which a plain search must not do. Nor
-        # does auto mode in a crucible that has never been embedded.
-        idx = None
-        embedded = 0
-        has_embeddings = db.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'embeddings'"
-        ).fetchone() is not None
-        if mode in ("semantic", "hybrid") or (mode == "auto" and has_embeddings):
-            idx = EmbeddingIndex(db.conn, model=model, url=url)
-            idx.initialize()
-            embedded = idx.stats()["embedded_with_model"]
-
-        effective_mode = mode
-        if mode == "auto":
-            effective_mode = "hybrid" if embedded > 0 else "fts"
-
-        results = None
-        if effective_mode in ("hybrid", "semantic"):
-            if effective_mode == "semantic" and embedded == 0:
-                raise click.ClickException(
-                    f"No embeddings from {idx.model} found. "
-                    f"Run `crucible embed -m {idx.model}` first."
-                )
-            try:
-                if effective_mode == "hybrid":
-                    kwargs = dict(limit=limit, fts_weight=fts_weight,
-                                  semantic_weight=semantic_weight, raw=raw,
-                                  filters=flt)
-                    if search_all and peers:
-                        results = idx.hybrid_search_all(query, peers=peers, **kwargs)
-                    else:
-                        results = idx.hybrid_search(query, **kwargs)
-                elif search_all and peers:
-                    results = idx.search_all(query, peers=peers, limit=limit, filters=flt)
-                else:
-                    results = idx.search(query, limit=limit, filters=flt)
-            except EmbeddingError as e:
-                if mode != "auto":
-                    raise click.ClickException(str(e))
-                click.echo(f"Warning: {e}\nFalling back to keyword search.", err=True)
-                effective_mode = "fts"
-            peer_warnings.extend(idx.warnings)
-
-        if effective_mode == "fts":
+        if listing:
+            effective_mode = "list"
             if search_all:
-                results = db.search_all(query, limit=limit, peers=peers, filters=flt)
+                results = db.filtered_all(flt, limit=limit, peers=peers)
                 peer_warnings.extend(db.peer_warnings)
             else:
-                results = db.search(query, limit=limit, filters=flt)
+                results = db.filtered(flt, limit=limit)
+        else:
+            # Keyword search never touches the embeddings table: initialize()
+            # creates or migrates it, which a plain search must not do. Nor
+            # does auto mode in a crucible that has never been embedded.
+            idx = None
+            embedded = 0
+            has_embeddings = db.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'embeddings'"
+            ).fetchone() is not None
+            if mode in ("semantic", "hybrid") or (mode == "auto" and has_embeddings):
+                idx = EmbeddingIndex(db.conn, model=model, url=url)
+                idx.initialize()
+                embedded = idx.stats()["embedded_with_model"]
+
+            effective_mode = mode
+            if mode == "auto":
+                effective_mode = "hybrid" if embedded > 0 else "fts"
+
+            results = None
+            if effective_mode in ("hybrid", "semantic"):
+                if effective_mode == "semantic" and embedded == 0:
+                    raise click.ClickException(
+                        f"No embeddings from {idx.model} found. "
+                        f"Run `crucible embed -m {idx.model}` first."
+                    )
+                try:
+                    if effective_mode == "hybrid":
+                        kwargs = dict(limit=limit, fts_weight=fts_weight,
+                                      semantic_weight=semantic_weight, raw=raw,
+                                      filters=flt)
+                        if search_all and peers:
+                            results = idx.hybrid_search_all(query, peers=peers, **kwargs)
+                        else:
+                            results = idx.hybrid_search(query, **kwargs)
+                    elif search_all and peers:
+                        results = idx.search_all(query, peers=peers, limit=limit, filters=flt)
+                    else:
+                        results = idx.search(query, limit=limit, filters=flt)
+                except EmbeddingError as e:
+                    if mode != "auto":
+                        raise click.ClickException(str(e))
+                    click.echo(f"Warning: {e}\nFalling back to keyword search.", err=True)
+                    effective_mode = "fts"
+                peer_warnings.extend(idx.warnings)
+
+            if effective_mode == "fts":
+                if search_all:
+                    results = db.search_all(query, limit=limit, peers=peers, filters=flt)
+                    peer_warnings.extend(db.peer_warnings)
+                else:
+                    results = db.search(query, limit=limit, filters=flt)
         # A tag no local article carries is most likely a typo; with --all
         # a peer may still carry it.
         if not search_all:

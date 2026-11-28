@@ -315,3 +315,70 @@ def test_mcp_search_expands_tags(hier):
     out = s.search("barrier", tags="electronic_structure")
     assert {r["title"] for r in out["results"]} == {"DFT barrier", "CC barrier"}
     assert s.search("barrier", tags="electronic_structure", exact=True)["results"] == []
+
+
+# -- filters with no query (issue #54) -------------------------------------------
+
+def test_filters_without_a_query_list_every_match(kb):
+    """No query to rank by: every article passing the filters, by title."""
+    for q in ((), ("",), ("  ",)):
+        assert titles(*q, "--tag", "dft") == ["DFT barriers", "DFT zeolite barriers"]
+    assert titles("--type", "method") == ["DFT zeolite barriers"]
+    assert titles("--type", "concept", "--tag", "dft") == ["DFT barriers"]
+    assert titles("--type", "concept", "-n", "2") == ["DFT barriers", "Loud one"]
+    # --mode has nothing to rank, so every mode lists the same.
+    for mode in ("fts", "auto", "semantic", "hybrid"):
+        assert titles("", "--mode", mode, "--tag", "dft") == [
+            "DFT barriers", "DFT zeolite barriers"]
+
+
+def test_no_query_and_no_filter_is_an_error(kb):
+    for args in ((), ("",)):
+        r = invoke("search", *args)
+        assert r.exit_code == 2
+        assert "Give a QUERY, or --tag/--type" in r.output
+
+
+def test_no_query_with_an_unknown_tag_warns(kb):
+    r = invoke("search", "--tag", "nosuchtag")
+    assert "No results." in r.stdout
+    assert "no article is tagged 'nosuchtag'" in r.stderr
+
+
+def test_no_query_expands_the_taxonomy(hier):
+    assert set(titles("--tag", "electronic_structure")) == {"DFT barrier", "CC barrier"}
+    assert titles("--tag", "methods", "--exact") == ["Method barrier"]
+
+
+def test_no_query_across_crucibles(hier, tmp_path, monkeypatch):
+    peer = _make_project(tmp_path / "peer", monkeypatch, {})
+    (peer / ".crucible" / "taxonomy.org").write_text("#+TAGS: [ methods : md ]\n")
+    _write(peer, [("p.org", "Peer MD barrier", "A barrier from MD.", ("md",), "concept")])
+    monkeypatch.chdir(hier)
+    r = invoke("search", "--all", "--tag", "methods", "--json")
+    assert r.exit_code == 0, r.output
+    rows = json.loads(r.stdout)
+    assert [x["title"] for x in rows] == [
+        "CC barrier", "DFT barrier", "Method barrier", "Peer MD barrier"]
+    peer_row = rows[-1]
+    assert peer_row["_untrusted"] is True
+    assert peer_row["_abs_path"].startswith(str(peer))
+    assert "no article is tagged" not in r.stderr
+
+
+def test_mcp_filters_without_a_query(kb, hier):
+    s = CrucibleService([Served("kb", kb), Served("hier", hier)])
+    for mode in ("fts", "auto"):
+        out = s.search("", crucible="kb", mode=mode, tags="dft")
+        assert [r["title"] for r in out["results"]] == [
+            "DFT barriers", "DFT zeolite barriers"]
+        assert {r["mode"] for r in out["results"]} == {"list"}
+    out = s.search("", types="method")
+    assert [(r["crucible"], r["title"]) for r in out["results"]] == [
+        ("kb", "DFT zeolite barriers"), ("hier", "Method barrier")]
+    # Each crucible expands tags with its own taxonomy.
+    out = s.search("", tags="electronic_structure")
+    assert {r["title"] for r in out["results"]} == {"DFT barrier", "CC barrier"}
+    assert len(s.search("", types="concept", limit=2)["results"]) == 2
+    with pytest.raises(ServeError, match="give a query"):
+        s.search("  ")
