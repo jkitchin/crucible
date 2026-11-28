@@ -18,7 +18,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from crucible.database import ARTICLE_TYPES, CrucibleDB, SearchFilter, fts_rows
+from crucible.database import (ARTICLE_TYPES, CrucibleDB, SearchFilter, filtered_rows,
+                               fts_rows)
 
 CRUCIBLE_DIR = ".crucible"
 SNIPPET_CHARS = 300
@@ -226,6 +227,8 @@ class CrucibleService:
         tags keeps articles carrying every tag (or a tag under it in the
         crucible's taxonomy, unless exact); types, articles of any of the
         types. Either may be a list or a space or comma separated string.
+        With tags or types, query may be empty: every article passing the
+        filters is listed, by title then crucible, with mode "list".
         """
         if mode not in ("auto", "fts", "semantic", "hybrid"):
             raise ServeError(f"mode must be auto, fts, semantic or hybrid, not {mode!r}")
@@ -234,10 +237,16 @@ class CrucibleService:
         if bad:
             raise ServeError(f"article type must be one of {', '.join(ARTICLE_TYPES)},"
                              f" not {bad[0]!r}")
-        filters = dict(filters=SearchFilter(tags=tuple(tags), types=tuple(types),
-                                            exact=exact) or None)
+        flt = SearchFilter(tags=tuple(tags), types=tuple(types), exact=exact)
+        filters = dict(filters=flt or None)
         limit = _clamp(limit)
         notes: list[str] = []
+        if not (query or "").strip():
+            if not flt:
+                raise ServeError("give a query, or tags or article_type to "
+                                 "list the articles they select")
+            return {"results": self._list_filtered(crucible, flt, limit),
+                    "notes": notes}
         per: list[list[dict]] = []
         for s in self._targets(crucible):
             db = self._open(s)
@@ -252,6 +261,21 @@ class CrucibleService:
         for i in range(max((len(p) for p in per), default=0)):
             merged += [p[i] for p in per if i < len(p)]
         return {"results": merged[:limit], "notes": notes}
+
+    def _list_filtered(self, crucible, flt, limit) -> list[dict]:
+        """Every article passing flt in the targeted crucibles, each with
+        its own taxonomy, by title then crucible."""
+        rows: list[dict] = []
+        for s in self._targets(crucible):
+            db = self._open(s)
+            try:
+                rows += [dict(self._row(s, r), snippet=_snippet(r), mode="list")
+                         for r in filtered_rows(db.conn, flt, limit)]
+            finally:
+                db.close()
+        rows.sort(key=lambda r: ((r["title"] or "").casefold(), r["crucible"],
+                                 r["path"] or ""))
+        return rows[:limit]
 
     def _search_one(self, db, query, limit, mode, notes, s,
                     filters) -> tuple[list[dict], str]:
@@ -413,7 +437,7 @@ def build_server(service: CrucibleService, host: str = "127.0.0.1",
             return _dump({"error": str(e)})
 
     @mcp.tool()
-    def search(query: str, crucible: str = "", limit: int = 10,
+    def search(query: str = "", crucible: str = "", limit: int = 10,
                mode: str = "auto", tags: str = "", article_type: str = "",
                exact_tags: bool = False) -> str:
         """Search articles. mode: auto (hybrid when embeddings exist),
@@ -423,7 +447,9 @@ def build_server(service: CrucibleService, host: str = "127.0.0.1",
         carrying all of them, where a tag also matches the narrower tags
         under it in the crucible's taxonomy unless exact_tags is true;
         article_type (concept, summary, comparison, method; several
-        allowed) keeps articles of any of those types."""
+        allowed) keeps articles of any of those types. With tags or
+        article_type, query may be empty to list every article they keep,
+        by title."""
         return run(service.search, query, crucible or None, limit, mode,
                    tags or None, article_type or None, exact_tags)
 
