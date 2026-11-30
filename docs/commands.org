@@ -78,10 +78,16 @@ unpaired =<!-- crucible-knowledge-base -->= marker, =install= and
 Ingest a source into the crucible.
 
 #+BEGIN_SRC bash
-crucible ingest SOURCE [OPTIONS]
+crucible ingest SOURCE... [OPTIONS]
 #+END_SRC
 
-SOURCE is a file path, URL, glob pattern, or =-= for stdin.
+SOURCES are file paths, a URL, glob patterns, or =-= (the default) for
+stdin. Several files, such as the list a shell expands =*.pdf= into, and
+quoted globs that crucible expands itself (=**= matches subdirectories)
+are ingested one by one: a duplicate, a missing file or a file that
+fails is reported and skipped, and the rest are still ingested. A URL or
+=-= must be the only source, and =--title=, =--url=, =--doi= and
+=--bibtex=, which describe a single source, are refused with several.
 
 | Option | Description |
 |----------------------------+------------------------------------------------|
@@ -103,7 +109,8 @@ Examples:
 #+BEGIN_SRC bash
 crucible ingest paper.pdf
 crucible ingest paper.pdf -t "Smith 2024" -a "Smith, J." --date 2024-03-15
-crucible ingest "papers/*.pdf"
+crucible ingest papers/*.pdf
+crucible ingest "notebooks/**/*.org" --type notebook
 crucible ingest lab-notes.org --type notebook
 echo "content" | crucible ingest - -t "Title" --type web
 crucible ingest paper.pdf --doi 10.1021/acscatal.5b00001
