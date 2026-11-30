@@ -516,7 +516,7 @@ def init(root):
 
 
 @cli.command()
-@click.argument("source", default="-")
+@click.argument("sources", nargs=-1)
 @click.option("--title", "-t", default=None, help="Source title (auto-detected if omitted)")
 @click.option("--type", "source_type",
               type=click.Choice(["pdf", "web", "notebook", "data", "other"]),
@@ -539,15 +539,21 @@ def init(root):
               help="Then distill the new sources with an agent (see `crucible distill`)")
 @click.option("--agent", envvar="CRUCIBLE_AGENT", default="claude",
               show_envvar=True, help="The agent --distill runs (default: claude)")
-def ingest(source, title, source_type, shareable, url, date, author, doi, restore,
+def ingest(sources, title, source_type, shareable, url, date, author, doi, restore,
            bibtex, filename, then_distill, agent):
-    """Ingest a source into Crucible.
+    """Ingest sources into Crucible.
 
-    SOURCE is a file path, URL, glob pattern, or - for stdin.
+    SOURCES are file paths, a URL, glob patterns, or - (the default) for
+    stdin. Several files, as a shell expands *.pdf into, or a quoted glob
+    that crucible expands itself (with ** for subdirectories), are
+    ingested one by one: a duplicate or a file that fails is reported
+    and skipped, and the rest go on. A URL or - must be the only source.
 
     Examples:
 
       crucible ingest paper.pdf
+
+      crucible ingest *.pdf
 
       crucible ingest https://example.com/article
 
@@ -591,6 +597,28 @@ def ingest(source, title, source_type, shareable, url, date, author, doi, restor
                 "The --bibtex value holds more than one BibTeX entry; "
                 "pass exactly one entry per ingested source"
             )
+
+    sources = sources or ("-",)
+    is_glob = [("*" in a or "?" in a) for a in sources]
+    for a in sources:
+        if len(sources) > 1 and (a == "-" or a.startswith(("http://", "https://"))):
+            raise click.UsageError(
+                f"{a} must be the only source: ingest it on its own, "
+                "then the files")
+    batch = len(sources) > 1 or is_glob[0]
+    if batch:
+        # These describe one source; applied to every file they would give
+        # them all the same title, entry or DOI.
+        per_file = [opt for opt, value in (
+            ("--title", title), ("--url", url), ("--doi", doi), ("--bibtex", bibtex),
+        ) if value]
+        if per_file:
+            raise click.UsageError(
+                f"{', '.join(per_file)} describe a single source and cannot be "
+                "used with several files or a glob pattern; ingest those files "
+                "one at a time"
+            )
+    source = sources[0]
 
     if then_distill:
         from crucible.distill import describe_agent
@@ -668,24 +696,37 @@ def ingest(source, title, source_type, shareable, url, date, author, doi, restor
         _print_ingest_result(result)
 
     else:
-        # Check for glob pattern
-        if "*" in source or "?" in source:
-            # These describe one source; applied to every matched file they
-            # would give them all the same title, entry or DOI.
-            per_file = [opt for opt, value in (
-                ("--title", title), ("--url", url), ("--doi", doi), ("--bibtex", bibtex),
-            ) if value]
-            if per_file:
-                raise click.UsageError(
-                    f"{', '.join(per_file)} describe a single source and cannot be "
-                    "used with a glob pattern; ingest those files one at a time"
-                )
-            paths = sorted(globmod.glob(source, recursive=True))
-            paths = [Path(p) for p in paths if Path(p).is_file()]
+        if batch:
+            paths: list[Path] = []
+            seen: set[Path] = set()
+            missing: list[str] = []
+            for arg, globbed in zip(sources, is_glob):
+                if globbed:
+                    found = [Path(m) for m in sorted(globmod.glob(arg, recursive=True))
+                             if Path(m).is_file()]
+                    if not found:
+                        missing.append(f"no files matched {arg}")
+                else:
+                    found = [Path(arg)]
+                for f in found:
+                    key = f.resolve()
+                    if key not in seen:
+                        seen.add(key)
+                        paths.append(f)
             if not paths:
-                raise click.ClickException(f"No files matched: {source}")
+                raise click.ClickException(
+                    "No files to ingest: " + "; ".join(missing or ["none given"]))
+            for why in missing:
+                click.echo(f"  Warning: {why}", err=True)
             click.echo(f"Ingesting {len(paths)} files...")
             for p in paths:
+                if p.is_dir():
+                    click.echo(f"  SKIP {p}: a directory (use a glob such as "
+                               f"'{p / '*.pdf'}')", err=True)
+                    continue
+                if not p.exists():
+                    click.echo(f"  SKIP {p}: not found", err=True)
+                    continue
                 try:
                     result = noted(ingest_source(
                         root=root, db=db, source_path=p,
@@ -5974,9 +6015,11 @@ TYPICAL WORKFLOW
         "ingest": """
 INGEST COMMAND
 
-  crucible ingest SOURCE [OPTIONS]
+  crucible ingest SOURCE... [OPTIONS]
 
-SOURCE is a file path or - for stdin.
+SOURCES are file paths, a URL, glob patterns, or - for stdin. Several
+files (crucible ingest *.pdf) are ingested one by one, skipping any that
+fail; a URL or - must be the only source.
 
 Options:
   -t, --title TEXT          Source title (auto-detected if omitted)
