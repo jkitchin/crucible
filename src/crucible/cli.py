@@ -600,7 +600,10 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
             )
         if len(parsed_entries) > 1:
             if bibtex_from_file:
-                bib_library = BibLibrary(parsed_entries)
+                bib_library = BibLibrary(
+                    parsed_entries,
+                    strings=bibtex_mod.string_definitions(bibtex),
+                )
                 bibtex = None
             else:
                 raise click.ClickException(
