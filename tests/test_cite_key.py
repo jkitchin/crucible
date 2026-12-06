@@ -1,11 +1,14 @@
 """Tests for generate_cite_key default, ORG_REF_KEY_FORMAT, and multi-entry --bibtex lookup."""
 
+import json
+
 import pytest
 from click.testing import CliRunner
 
 from crucible import bibtex as bibtex_mod
 from crucible import ingest as ingest_module
 from crucible.cli import cli
+from crucible.database import CrucibleDB
 from crucible.ingest import generate_cite_key
 
 
@@ -126,6 +129,20 @@ class TestOrgRefCiteKey:
                 r"\"Uber Catalysis", ["Ludwig van Beethoven"], "1824"
             )
             == "beethoven-1824-ueber-catal"
+        )
+
+    def test_oe_ligature_transcriptions(self):
+        assert (
+            generate_cite_key(
+                r"C{\oe}ur Study", ["Author, A"], "2024"
+            )
+            == "author-2024-coeur-study"
+        )
+        assert (
+            generate_cite_key(
+                r"{\OE}uvre Study", ["Author, A"], "2024"
+            )
+            == "author-2024-oeuvr-study"
         )
 
     def test_missing_author_or_year_or_title(self):
@@ -297,3 +314,197 @@ class TestMultiEntryBibtexLookup:
         keys = bibtex_mod.keys((kb / ".crucible/references.bib").read_text())
         assert "soetaert-1996-model-early" in keys
         assert any(k.startswith("unmatched") and "-" not in k for k in keys)
+
+    def test_oe_ligature_computed_key_library_match(self, kb, tmp_path, monkeypatch):
+        lib = tmp_path / "library.bib"
+        lib.write_text(
+            "@article{some_other_key,\n"
+            "  author = {Lefevre, Luc},\n"
+            "  title = {C{\\oe}ur Mechanics},\n"
+            "  journal = {Journal of Mechanics},\n"
+            "  year = {2021},\n"
+            "  note = {OE matched}\n"
+            "}\n\n"
+            + self.LIBRARY
+        )
+        pdf = tmp_path / "lefevre-2021-coeur-mechan.pdf"
+        pdf.write_bytes(b"%PDF-1.4 coeur\n")
+        monkeypatch.setattr(ingest_module, "extract_text", lambda p: "plain text")
+        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+
+        r = _run("ingest", str(pdf), "--bibtex", f"@{lib}")
+        assert _cite_key(r) == "lefevre-2021-coeur-mechan"
+        entries = bibtex_mod.entries((kb / ".crucible/references.bib").read_text())
+        assert entries[0].get("note") == "OE matched"
+
+    def test_string_macros_expanded_in_library_and_references_bib(self, kb, tmp_path, monkeypatch):
+        lib = tmp_path / "library.bib"
+        lib.write_text(
+            '@string{first_author = "Smith, Alice"}\n'
+            '@string{acs = "Am. Chem. Soc."}\n'
+            '@string{jacs = "J. " # acs}\n'
+            "@article{macro_key,\n"
+            "  author = first_author,\n"
+            "  title = {Catalytic Macro Study},\n"
+            "  journal = jacs,\n"
+            "  year = {2022}\n"
+            "}\n\n"
+            + self.LIBRARY
+        )
+        pdf = tmp_path / "smith-2022-catal-macro-study.pdf"
+        pdf.write_bytes(b"%PDF-1.4 macro\n")
+        monkeypatch.setattr(ingest_module, "extract_text", lambda p: "plain text")
+        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+
+        r = _run("ingest", str(pdf), "--bibtex", f"@{lib}")
+        assert _cite_key(r) == "smith-2022-catal-macro-study"
+        bib_text = (kb / ".crucible/references.bib").read_text()
+        entries = bibtex_mod.entries(bib_text)
+        assert entries[0].get("journal") == "J. Am. Chem. Soc."
+        assert entries[0].get("author") == "Smith, Alice"
+        assert "journal = jacs" not in bib_text
+
+    def test_org_ref_key_collision_rejects_conflicting_doi_or_title(self, kb, tmp_path, monkeypatch):
+        # Both titles compute smith-2024-deep-learn
+        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+        monkeypatch.setattr(
+            ingest_module,
+            "fetch_bibtex_from_doi",
+            lambda doi, timeout=10.0: (
+                "@article{fetched,\n"
+                "  author = {Smith, Jane},\n"
+                "  title = {Deep Learning Chemistry Methods},\n"
+                "  journal = {Chem Journal},\n"
+                "  year = {2024},\n"
+                "  doi = {10.1234/chem}\n"
+                "}"
+                if doi == "10.1234/chem"
+                else None
+            ),
+        )
+
+        # Case A: library entry has conflicting DOI 10.1234/bio
+        lib_with_doi = tmp_path / "lib_doi.bib"
+        lib_with_doi.write_text(
+            "@article{smith-2024-deep-learn,\n"
+            "  author = {Smith, Jane},\n"
+            "  title = {Deep Learning Biology Methods},\n"
+            "  journal = {Bio Journal},\n"
+            "  year = {2024},\n"
+            "  doi = {10.1234/bio}\n"
+            "}\n\n"
+            + self.LIBRARY
+        )
+        pdf1 = tmp_path / "chem_paper1.pdf"
+        pdf1.write_bytes(b"%PDF-1.4 chem1\n")
+        monkeypatch.setattr(
+            ingest_module, "extract_text",
+            lambda p: "Deep Learning Chemistry Methods\ndoi: 10.1234/chem\n",
+        )
+        r1 = _run("ingest", str(pdf1), "--bibtex", f"@{lib_with_doi}")
+        assert _cite_key(r1) == "smith-2024-deep-learn"
+        e1 = bibtex_mod.entries((kb / ".crucible/references.bib").read_text())[0]
+        assert e1.get("title") == "Deep Learning Chemistry Methods"
+        assert e1.get("doi") == "10.1234/chem"
+
+        # Case B: library entry has NO DOI field -> still rejected by title conflict
+        kb2 = tmp_path / "kb2"
+        kb2.mkdir()
+        monkeypatch.chdir(kb2)
+        assert CliRunner().invoke(cli, ["init", "--root", str(kb2)]).exit_code == 0
+        lib_no_doi = tmp_path / "lib_nodoi.bib"
+        lib_no_doi.write_text(
+            "@article{smith-2024-deep-learn,\n"
+            "  author = {Smith, Jane},\n"
+            "  title = {Deep Learning Biology Methods},\n"
+            "  journal = {Bio Journal},\n"
+            "  year = {2024}\n"
+            "}\n\n"
+            + self.LIBRARY
+        )
+        r2 = _run("ingest", str(pdf1), "--bibtex", f"@{lib_no_doi}")
+        e2 = bibtex_mod.entries((kb2 / ".crucible/references.bib").read_text())[0]
+        assert e2.get("title") == "Deep Learning Chemistry Methods"
+        assert e2.get("doi") == "10.1234/chem"
+
+        # Case C: Stage 1a stem match rejected when explicit --doi conflicts
+        kb3 = tmp_path / "kb3"
+        kb3.mkdir()
+        monkeypatch.chdir(kb3)
+        assert CliRunner().invoke(cli, ["init", "--root", str(kb3)]).exit_code == 0
+        pdf_stem = tmp_path / "smith-2024-deep-learn.pdf"
+        pdf_stem.write_bytes(b"%PDF-1.4 chem-stem\n")
+        r3 = _run("ingest", str(pdf_stem), "--doi", "10.1234/chem", "--bibtex", f"@{lib_with_doi}")
+        assert _cite_key(r3) == "smith-2024-deep-learn"
+        e3 = bibtex_mod.entries((kb3 / ".crucible/references.bib").read_text())[0]
+        assert e3.get("title") == "Deep Learning Chemistry Methods"
+        assert e3.get("doi") == "10.1234/chem"
+
+    def test_key_matched_entry_discards_unverified_text_doi_but_keeps_own_and_explicit_doi(
+        self, kb, tmp_path, monkeypatch
+    ):
+        lib = tmp_path / "library.bib"
+        lib.write_text(self.LIBRARY)
+        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+
+        # 1. Key-matched DOI-less entry whose PDF text cites another paper's DOI
+        pdf_cited = tmp_path / "OtherPaper2020.pdf"
+        pdf_cited.write_bytes(b"%PDF-1.4 otherpaper-cited\n")
+        monkeypatch.setattr(
+            ingest_module, "extract_text",
+            lambda p: "Quantum Chemistry Methods\nSee doi: 10.1016/0016-7037(96)00013-0 for comparison.\n",
+        )
+        r1 = _run("ingest", str(pdf_cited), "--bibtex", f"@{lib}")
+        assert _cite_key(r1) == "doe-2020-quant-chemis-method"
+        e1 = bibtex_mod.entries((kb / ".crucible/references.bib").read_text())[0]
+        assert e1.get("title") == "Quantum Chemistry Methods"
+        assert e1.get("note") == "Curated note"
+        assert e1.get("doi") is None
+
+        db = CrucibleDB(kb / ".crucible/crucible.db")
+        try:
+            src1 = next(s for s in db.list_sources() if s["title"] == "Quantum Chemistry Methods")
+            meta1 = json.loads(src1["metadata"] or "{}")
+            assert "doi" not in meta1
+        finally:
+            db.close()
+
+        # 2. Key-matched library entry WITH its own DOI keeps its own DOI, not text DOI
+        pdf_own = tmp_path / "soetaert-1996-model-early.pdf"
+        pdf_own.write_bytes(b"%PDF-1.4 soetaert-own-doi\n")
+        monkeypatch.setattr(
+            ingest_module, "extract_text",
+            lambda p: "Cites unrelated doi: 10.9999/unrelated\n",
+        )
+        _run("ingest", str(pdf_own), "--bibtex", f"@{lib}")
+        entries = bibtex_mod.entries((kb / ".crucible/references.bib").read_text())
+        soetaert_entry = next(e for e in entries if e.key == "soetaert-1996-model-early")
+        assert soetaert_entry.get("doi") == "10.1016/0016-7037(96)00013-0"
+
+        db = CrucibleDB(kb / ".crucible/crucible.db")
+        try:
+            src2 = next(
+                s for s in db.list_sources()
+                if json.loads(s["metadata"] or "{}").get("cite_key") == "soetaert-1996-model-early"
+            )
+            meta2 = json.loads(src2["metadata"] or "{}")
+            assert meta2.get("doi") == "10.1016/0016-7037(96)00013-0"
+        finally:
+            db.close()
+
+        # 3. Key-matched DOI-less entry with explicit --doi keeps the explicit DOI
+        kb2 = tmp_path / "kb2"
+        kb2.mkdir()
+        monkeypatch.chdir(kb2)
+        assert CliRunner().invoke(cli, ["init", "--root", str(kb2)]).exit_code == 0
+        pdf_explicit = tmp_path / "OtherPaper2020.pdf"
+        _run("ingest", str(pdf_explicit), "--doi", "10.5555/explicit", "--bibtex", f"@{lib}")
+        e3 = bibtex_mod.entries((kb2 / ".crucible/references.bib").read_text())[0]
+        assert e3.get("title") == "Quantum Chemistry Methods"
+        assert e3.get("doi") == "10.5555/explicit"
+        db2 = CrucibleDB(kb2 / ".crucible/crucible.db")
+        try:
+            src3 = db2.list_sources()[0]
+            assert json.loads(src3["metadata"] or "{}").get("doi") == "10.5555/explicit"
+        finally:
+            db2.close()
