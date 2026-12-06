@@ -388,13 +388,176 @@ def validate_date(date: str | None) -> str | None:
     return date
 
 
-def generate_cite_key(title: str, authors: list[str] | None, date: str | None) -> str:
-    """Generate a BibTeX cite key from source metadata.
+_ORG_REF_KEY_ENV = "ORG_REF_KEY_FORMAT"
+_ORG_REF_LOWER_CASE_WORDS = frozenset({
+    "a", "an", "on", "and", "for", "the", "of", "in",
+})
+_BIBTEX_TRANSCRIPTIONS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\\aa"), "a"),
+    (re.compile(r"\\AA"), "A"),
+    (re.compile(r'\\"a|"a|\\ae'), "ae"),
+    (re.compile(r'\\"A|"A|\\AE'), "Ae"),
+    (re.compile(r"\\i"), "i"),
+    (re.compile(r"\\j"), "j"),
+    (re.compile(r"\\l"), "l"),
+    (re.compile(r"\\L"), "L"),
+    (re.compile(r'\\"o|"o|\\o|\\oe'), "oe"),
+    (re.compile(r'\\"O|"O|\\O|\\OE'), "Oe"),
+    (re.compile(r'\\"s|"s|\\3'), "ss"),
+    (re.compile(r'\\"u|"u'), "ue"),
+    (re.compile(r'\\"U|"U'), "Ue"),
+    (re.compile(r"\\[-`'^~=.uvHtcdb]"), ""),
+    (re.compile(r"~"), " "),
+    (re.compile(r"[ \t\n]*(?:\\)?[ \t\n]+"), " "),
+    (re.compile(r"""[`'"{}#]"""), ""),
+]
+_BIBTEX_TITLE_TERMINATOR = re.compile(r"[.!?:;]|--")
+_BIBTEX_TITLEWORD_IGNORE = re.compile(
+    r"^(?:A|An|On|The|Eine?|Der|Die|Das|[^A-Z].*|.*[^A-Za-z0-9].*)\Z"
+)
 
-    Format: firstauthor_surname + year, e.g. smith2024.
-    Falls back to title slug + year. Accented letters are transliterated
-    (Müller -> muller).
+
+def _use_org_ref_key_format() -> bool:
+    """Whether ORG_REF_KEY_FORMAT is set to a truthy value."""
+    val = os.environ.get(_ORG_REF_KEY_ENV)
+    if val is None:
+        return False
+    return val.strip().lower() not in ("", "0", "false", "no")
+
+
+def _bibtex_transcribe(text: str) -> str:
+    """Apply bibtex-autokey-transcriptions and ASCII folding."""
+    for pattern, repl in _BIBTEX_TRANSCRIPTIONS:
+        text = pattern.sub(repl, text)
+    return ascii_fold(text)
+
+
+def _bibtex_autokey_abbrev(word: str, length: int) -> str:
+    """Port of Emacs bibtex-autokey-abbrev: truncate after first consonant at/after length."""
+    if len(word) <= abs(length):
+        return word
+    if length == 0:
+        return ""
+    if length < 0:
+        return word[:abs(length)]
+    m = re.search(r"[^aeiouAEIOU]", word[length - 1:])
+    if m:
+        return word[: length - 1 + m.start() + 1]
+    return word
+
+
+def _org_ref_title_case(title: str) -> str:
+    """Port of org-ref-title-case from org-ref-bibtex.el."""
+    words = title.split()
+    if not words:
+        return ""
+    cased = []
+    for word in words:
+        if word.count(".") > 1:
+            cased.append(word)
+        elif re.search(r"[\${}()\\]", word):
+            cased.append(word)
+        elif word.lower() in _ORG_REF_LOWER_CASE_WORDS:
+            cased.append(word.lower())
+        elif word.startswith('"'):
+            cased.append('"' + word[1:].capitalize())
+        else:
+            cased.append(word.capitalize())
+    if cased[0] in _ORG_REF_LOWER_CASE_WORDS:
+        cased[0] = cased[0].capitalize()
+    result = " ".join(cased)
+    return re.sub(r"([a-zA-Z]-)([a-z])", lambda m: m.group(1) + m.group(2).upper(), result)
+
+
+def _org_ref_name_part(authors: list[str] | None) -> str:
+    """Extract first author's surname following bibtex-autokey-demangle-name."""
+    if not authors or not authors[0] or not authors[0].strip():
+        return ""
+    fullname = _bibtex_transcribe(authors[0]).strip()
+    if not fullname:
+        return ""
+    m = (
+        re.search(r"([A-Z][^, ]*)[^,]*,", fullname)
+        or re.search(r"([^, ]*),", fullname)
+        or re.search(r"(?:\b[a-z][^ ]* +)+([A-Z][^ ]*)", fullname)
+        or re.search(r"([^ ]+) *\Z", fullname)
+    )
+    if not m:
+        return ""
+    return re.sub(r"[^a-zA-Z0-9-]", "", m.group(1)).lower()
+
+
+def _org_ref_year_part(date: str | None) -> str:
+    """Extract 4-digit year following bibtex-autokey-get-year (year-length = 4)."""
+    if not date:
+        return ""
+    s = date.strip()
+    m = re.match(r"(\d{4})(?:-\d{2}(?:-\d{2})?)?\Z", s) or re.search(
+        r"(\d{4})[^a-zA-Z0-9]*\Z", s
+    )
+    return m.group(1)[-4:] if m else ""
+
+
+def _org_ref_title_part(title: str) -> str:
+    """Extract title words following org-ref-title-case + bibtex-autokey-get-title.
+
+    Uses titlewords=2, titlewords-stretch=1, titleword-length=5, separator='-'.
     """
+    if not title or not title.strip():
+        return ""
+    titlestring = _bibtex_transcribe(_org_ref_title_case(title))
+    m_term = _BIBTEX_TITLE_TERMINATOR.search(titlestring)
+    if m_term:
+        titlestring = titlestring[: m_term.start()]
+
+    titlewords_limit = 2
+    stretch = 1
+    titlewords: list[str] = []
+    titlewords_extra: list[str] = []
+    counter = 0
+
+    while counter < titlewords_limit + stretch:
+        m = re.search(r"\b\w+", titlestring)
+        if not m:
+            break
+        word = m.group(0)
+        titlestring = titlestring[m.end():]
+        if not _BIBTEX_TITLEWORD_IGNORE.match(word):
+            counter += 1
+            if counter <= titlewords_limit:
+                titlewords.append(word)
+            else:
+                titlewords_extra.append(word)
+
+    if not re.search(r"\b\w+", titlestring):
+        titlewords.extend(titlewords_extra)
+
+    return "-".join(_bibtex_autokey_abbrev(w, 5).lower() for w in titlewords)
+
+
+def _org_ref_cite_key(title: str, authors: list[str] | None, date: str | None) -> str | None:
+    """Build an org-ref cite key (name-year-titlewords), or None without author+year."""
+    name = _org_ref_name_part(authors)
+    year = _org_ref_year_part(date)
+    if not name or not year:
+        return None
+    title_part = _org_ref_title_part(title)
+    key = "-".join(p for p in (name, year, title_part) if p)
+    key = key.replace(":", "").replace("\\", "")
+    return key or None
+
+
+def _generate_cite_key_org_ref(title: str, authors: list[str] | None, date: str | None) -> str:
+    """Generate a BibTeX cite key matching org-ref's orcb-key + bibtex-generate-autokey.
+
+    Falls back to Crucible's default cite key when author or year is missing.
+    """
+    key = _org_ref_cite_key(title, authors, date)
+    return key if key is not None else _generate_cite_key_default(title, authors, date)
+
+
+def _generate_cite_key_default(title: str, authors: list[str] | None, date: str | None) -> str:
+    """Default Crucible cite key: firstauthor_surname + year, e.g. smith2024."""
     year = (date or "")[:4]
     if not re.fullmatch(r"\d{4}", year):
         year = "nd"
@@ -418,6 +581,93 @@ def generate_cite_key(title: str, authors: list[str] | None, date: str | None) -
     stop = {"the", "a", "an", "of", "on", "in", "for", "and", "to", "with"}
     word = next((w for w in words if w not in stop), words[0] if words else "unknown")
     return f"{word}{year}"
+
+
+def generate_cite_key(title: str, authors: list[str] | None, date: str | None) -> str:
+    """Generate a BibTeX cite key from source metadata.
+
+    Default format: firstauthor_surname + year, e.g. smith2024.
+    Falls back to title slug + year. Accented letters are transliterated
+    (Müller -> muller).
+
+    When the ORG_REF_KEY_FORMAT environment variable is set, uses the org-ref
+    (orcb-key / bibtex-generate-autokey) format: name-year-titlewords.
+    """
+    if _use_org_ref_key_format():
+        return _generate_cite_key_org_ref(title, authors, date)
+    return _generate_cite_key_default(title, authors, date)
+
+
+def _normalize_doi_key(doi: str | None) -> str:
+    """Normalize a DOI string for dictionary lookup."""
+    return _DOI_PREFIX.sub("", (doi or "").strip()).strip().rstrip(".").lower()
+
+
+def _entry_org_ref_key(entry: bibtex_mod.Entry) -> str | None:
+    """Compute the org-ref cite key for a BibTeX Entry."""
+    d = entry.as_dict()
+    entry_authors = (
+        _authors_from_bib(d.get("author", ""))
+        or _authors_from_bib(d.get("editor", ""))
+        or None
+    )
+    entry_date = d.get("date") or d.get("year") or None
+    return _org_ref_cite_key(d.get("title", ""), entry_authors, entry_date)
+
+
+class BibLibrary:
+    """Index of BibTeX entries for matching ingested sources by cite key or DOI."""
+
+    def __init__(self, entries: list[bibtex_mod.Entry]):
+        self.entries = entries
+        self._by_key: dict[str, bibtex_mod.Entry] = {}
+        self._by_key_ci: dict[str, list[bibtex_mod.Entry]] = {}
+        self._by_doi: dict[str, list[bibtex_mod.Entry]] = {}
+        self._by_org_ref_key: dict[str, list[bibtex_mod.Entry]] | None = None
+
+        for entry in entries:
+            self._by_key.setdefault(entry.key, entry)
+            self._by_key_ci.setdefault(entry.key.casefold(), []).append(entry)
+            norm_doi = _normalize_doi_key(entry.get("doi"))
+            if norm_doi:
+                self._by_doi.setdefault(norm_doi, []).append(entry)
+
+    @classmethod
+    def from_text(cls, text: str) -> "BibLibrary":
+        """Build a BibLibrary from raw BibTeX file contents."""
+        return cls(bibtex_mod.entries(text))
+
+    def _org_ref_index(self) -> dict[str, list[bibtex_mod.Entry]]:
+        if self._by_org_ref_key is None:
+            index: dict[str, list[bibtex_mod.Entry]] = {}
+            for entry in self.entries:
+                key = _entry_org_ref_key(entry)
+                if key:
+                    index.setdefault(key.casefold(), []).append(entry)
+            self._by_org_ref_key = index
+        return self._by_org_ref_key
+
+    def match_key(self, key: str) -> bibtex_mod.Entry | None:
+        """Match an entry by exact key, unique case-insensitive key, or unique org-ref key."""
+        if not key:
+            return None
+        if key in self._by_key:
+            return self._by_key[key]
+        ci = self._by_key_ci.get(key.casefold(), [])
+        if len(ci) == 1:
+            return ci[0]
+        org = self._org_ref_index().get(key.casefold(), [])
+        if len(org) == 1:
+            return org[0]
+        return None
+
+    def match_doi(self, doi: str) -> bibtex_mod.Entry | None:
+        """Match a unique entry by normalized DOI."""
+        norm = _normalize_doi_key(doi)
+        if not norm:
+            return None
+        matches = self._by_doi.get(norm, [])
+        return matches[0] if len(matches) == 1 else None
 
 
 def _bib_value(value: str) -> str:
@@ -1713,6 +1963,35 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
     )
 
 
+def _doi_entry_matches_source(
+    source_path: Path,
+    source_type: str,
+    doi: str,
+    entry_title: str,
+    title: str | None,
+    text: str,
+) -> tuple[bool, str | None]:
+    """Verify that a BibTeX entry found via text-extracted DOI belongs to this source."""
+    if source_type != "pdf":
+        if not _page_declares_doi(source_path, doi):
+            return False, (
+                f"Ignored DOI {doi} found in the text: the page's citation "
+                f"metadata does not name it. If it is this source's own, "
+                f"ingest it again with --doi {doi}"
+            )
+    elif title and not _declares_title(title, entry_title):
+        return False, (
+            f"Ignored DOI {doi} found in the text: it belongs to "
+            f"\"{entry_title}\", not \"{title}\""
+        )
+    elif not title and not _title_on_first_page(entry_title, text):
+        return False, (
+            f"Ignored DOI {doi} found in the text: its title "
+            f"\"{entry_title}\" is not near the start of the document"
+        )
+    return True, None
+
+
 def ingest_source(
     root: Path,
     db: CrucibleDB,
@@ -1727,6 +2006,7 @@ def ingest_source(
     bibtex: str | None = None,
     restore: bool = False,
     key_base: str | None = None,
+    bibtex_library: BibLibrary | None = None,
 ) -> dict:
     """Ingest a source file into Crucible.
 
@@ -1779,6 +2059,17 @@ def ingest_source(
     if shareable is None:
         shareable = source_type in ("notebook", "data")
 
+    # Stage 1a: match against a multi-entry --bibtex library by stem, explicit
+    # metadata org-ref key, or explicit --doi before checking restore/text.
+    if supplied_entry is None and bibtex_library is not None:
+        supplied_entry = bibtex_library.match_key(source_path.stem)
+        if supplied_entry is None and (authors or (title and date)):
+            cand_key = _org_ref_cite_key(title or "", authors, date)
+            if cand_key:
+                supplied_entry = bibtex_library.match_key(cand_key)
+        if supplied_entry is None and doi:
+            supplied_entry = bibtex_library.match_doi(doi)
+
     # A row that already holds the path this file would be stored at, while
     # the file itself is missing, is this source: on a fresh clone the
     # gitignored copy is absent and the row, rebuilt from its bib entry, has
@@ -1814,14 +2105,33 @@ def ingest_source(
     if not doi and may_carry_own_doi(source_type, source_path):
         doi = extract_doi_from_text(text)
 
+    warnings: list[str] = []
+
+    # Stage 1b: if a DOI was found in the text, check the multi-entry library.
+    if supplied_entry is None and bibtex_library is not None and doi:
+        cand_entry = bibtex_library.match_doi(doi)
+        if cand_entry is not None:
+            if doi_given:
+                supplied_entry = cand_entry
+            else:
+                ok, warn = _doi_entry_matches_source(
+                    source_path, source_type, doi,
+                    cand_entry.as_dict().get("title", ""), title, text,
+                )
+                if ok:
+                    supplied_entry = cand_entry
+                else:
+                    if warn:
+                        warnings.append(warn)
+                    doi = None
+
     # The bib entry. Preference order:
-    #   1. user-provided --bibtex string
+    #   1. user-provided --bibtex string (or matched entry from library)
     #   2. fetched from doi.org content negotiation (real entry type + fields)
     #   3. minimal entry from known metadata
     # Its key is a placeholder until the real one is chosen under the lock.
     placeholder = "crucible-pending-key"
     bib_entry = None
-    warnings: list[str] = []
     if supplied_entry is not None:
         # Only the entry itself: any comment or preamble before it is dropped.
         bib_entry = replace_cite_key(supplied_entry.text, placeholder)
@@ -1838,33 +2148,50 @@ def ingest_source(
     # when its declared title, if any, is the fetched one, or when the
     # fetched title is printed near the start, where a paper prints its own.
     if bib_entry is not None and supplied_entry is None and not doi_given:
-        fetched_title = known.get("title", "")
-        if source_type != "pdf":
-            if not _page_declares_doi(source_path, doi):
-                warnings.append(
-                    f"Ignored DOI {doi} found in the text: the page's citation "
-                    f"metadata does not name it. If it is this source's own, "
-                    f"ingest it again with --doi {doi}"
-                )
-                bib_entry, known, doi = None, {}, None
-        elif title and not _declares_title(title, fetched_title):
-            warnings.append(
-                f"Ignored DOI {doi} found in the text: it belongs to "
-                f"\"{fetched_title}\", not \"{title}\""
-            )
+        ok, warn = _doi_entry_matches_source(
+            source_path, source_type, doi, known.get("title", ""), title, text,
+        )
+        if not ok:
+            if warn:
+                warnings.append(warn)
             bib_entry, known, doi = None, {}, None
-        elif not title and not _title_on_first_page(fetched_title, text):
-            warnings.append(
-                f"Ignored DOI {doi} found in the text: its title "
-                f"\"{fetched_title}\" is not near the start of the document"
-            )
-            bib_entry, known, doi = None, {}, None
+
+    # Stage 2: if a verified DOI entry was fetched from doi.org, check whether
+    # its computed org-ref key matches an entry in the library (e.g., an entry
+    # without a doi field for a non-key PDF filename).
+    if bibtex_library is not None and supplied_entry is None and bib_entry is not None:
+        fetched_authors = (
+            _authors_from_bib(known.get("author", ""))
+            or _authors_from_bib(known.get("editor", ""))
+            or None
+        )
+        fetched_key = _org_ref_cite_key(
+            known.get("title", ""),
+            fetched_authors,
+            known.get("date") or known.get("year") or None,
+        )
+        matched = bibtex_library.match_key(fetched_key) if fetched_key else None
+        if matched is not None:
+            supplied_entry = matched
+            bib_entry = replace_cite_key(matched.text, placeholder)
+            known = _parse_bib_fields(bib_entry)
+
+    if bibtex_library is not None and supplied_entry is None:
+        warnings.append(
+            f"No matching entry found in --bibtex for {source_path.name}; "
+            "falling back to default ingest"
+        )
 
     # Title, authors and date for the key: what the user gave, else what
     # the entry says, else what the file says (title) or today (date).
     if title is None:
         title = known.get("title") or extract_title(source_path, text)
-    key_authors = authors or _authors_from_bib(known.get("author", "")) or None
+    key_authors = (
+        authors
+        or _authors_from_bib(known.get("author", ""))
+        or (_authors_from_bib(known.get("editor", "")) if _use_org_ref_key_format() else [])
+        or None
+    )
     date_given = date is not None
     entry_year = (known.get("date") or known.get("year") or "")[:4]
     if date is None:
