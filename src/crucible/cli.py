@@ -532,7 +532,9 @@ def init(root):
                    "with its name: restore it without checking its DOI or title")
 @click.option("--bibtex", default=None,
               help="Full BibTeX entry (overrides DOI lookup and auto-generation). "
-                   "Pass a path with --bibtex @file.bib to read from a file.")
+                   "Pass a path with --bibtex @file.bib to read from a file; "
+                   "a multi-entry file is searched by cite key (including org-ref "
+                   "keys) and DOI.")
 @click.option("--filename", "-f", default=None,
               help="Filename for stdin input (default: derived from title or timestamp)")
 @click.option("--distill", "then_distill", is_flag=True,
@@ -569,7 +571,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
     import sys
     import tempfile
 
-    from crucible.ingest import slugify, validate_date
+    from crucible.ingest import BibLibrary, slugify, validate_date
 
     try:
         date = validate_date(date)
@@ -578,25 +580,34 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
 
     # --bibtex @file.bib reads bibtex from a file. A literal entry starts
     # with @type{ or @type( ; anything else after the @ is a path.
+    bibtex_from_file = False
+    bib_library = None
     if bibtex and bibtex.startswith("@") and not _BIB_ENTRY_HEAD_RE.match(bibtex):
         bib_path = Path(bibtex[1:])
         if not bib_path.exists():
             raise click.ClickException(f"BibTeX file not found: {bib_path}")
         bibtex = _read_bibtex_export(bib_path)
+        bibtex_from_file = True
     if bibtex:
         # Decided by whether an entry is found, not by a leading "@": an
         # export may start with a comment such as "% Encoding: UTF-8".
         from crucible import bibtex as bibtex_mod
-        if bibtex_mod.first_entry(bibtex) is None:
+        parsed_entries = bibtex_mod.entries(bibtex)
+        if not parsed_entries:
             raise click.ClickException(
                 "The --bibtex value is not a complete BibTeX entry "
                 "(it holds no @type{key, ...} entry, or its braces are not balanced)"
             )
-        if len(bibtex_mod.entries(bibtex)) > 1:
-            raise click.ClickException(
-                "The --bibtex value holds more than one BibTeX entry; "
-                "pass exactly one entry per ingested source"
-            )
+        if len(parsed_entries) > 1:
+            if bibtex_from_file:
+                bib_library = BibLibrary(parsed_entries)
+                bibtex = None
+            else:
+                raise click.ClickException(
+                    "The --bibtex value holds more than one BibTeX entry; "
+                    "pass exactly one entry per ingested source, or pass a "
+                    "multi-entry file with --bibtex @file.bib"
+                )
 
     sources = sources or ("-",)
     is_glob = [("*" in a or "?" in a) for a in sources]
@@ -642,7 +653,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
             root=root, db=db, source_path=path,
             title=title, source_type=source_type, shareable=shareable,
             url=url, date=date, authors=list(author) if author else None,
-            doi=doi, bibtex=bibtex, restore=restore,
+            doi=doi, bibtex=bibtex, restore=restore, bibtex_library=bib_library,
         )
         kwargs.update(overrides)
         try:
@@ -732,7 +743,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                         root=root, db=db, source_path=p,
                         title=None, source_type=source_type, shareable=shareable,
                         url=None, date=date, authors=list(author) if author else None,
-                        restore=restore,
+                        restore=restore, bibtex_library=bib_library,
                     ))
                     for warning in result.get("warnings", ()):
                         click.echo(f"  Warning: {p}: {warning}", err=True)
@@ -6029,7 +6040,7 @@ Options:
   --date TEXT               ISO date (default: today)
   -a, --author TEXT         Author(s), repeatable
   --doi TEXT                DOI; the full BibTeX entry is fetched from doi.org
-  --bibtex TEXT             A BibTeX entry to use for the source
+  --bibtex TEXT             A BibTeX entry (or @file.bib library) for the source
   -f, --filename TEXT       Filename for stdin input
 
 Examples:
