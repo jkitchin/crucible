@@ -102,13 +102,36 @@ def _starts_entry(text: str, i: int) -> bool:
     return not text[line_start:i].strip() and _HEAD_RE.match(text, i) is not None
 
 
-def _parse_value(text: str, i: int) -> tuple[str, int, int, int] | None:
-    """Parse a field value at text[i]: braced, quoted, bare, joined with #.
+def _braces_balanced(value: str) -> bool:
+    """Whether every brace in value is closed, and closed in order."""
+    depth = 0
+    for c in value:
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
 
-    Returns (value, end, value_start, value_end), where the value span covers
-    the first part's content inside its delimiters.
+
+def _wrap_bib_value(value: str) -> str:
+    """Wrap a BibTeX value in braces, dropping unbalanced braces if needed."""
+    if not _braces_balanced(value):
+        value = value.replace("{", "").replace("}", "")
+    return "{" + value + "}"
+
+
+def _parse_value_parts(
+    text: str, i: int
+) -> tuple[list[tuple[bool, str, int, int]], int, int, int] | None:
+    """Parse a field value at text[i] into concatenated parts.
+
+    Returns (parts, end, value_start, value_end), where each part is
+    (is_bare, chunk, part_start, part_end) and part_start..part_end spans
+    that part including any outer delimiters.
     """
-    parts: list[str] = []
+    parts: list[tuple[bool, str, int, int]] = []
     span: tuple[int, int] | None = None
     n = len(text)
     while True:
@@ -129,7 +152,7 @@ def _parse_value(text: str, i: int) -> tuple[str, int, int, int] | None:
                 j += 1
             if j >= n:
                 return None
-            parts.append(text[i + 1:j])
+            parts.append((False, text[i + 1:j], i, j + 1))
             span = span or (i + 1, j)
             i = j + 1
         elif c == '"':
@@ -142,14 +165,14 @@ def _parse_value(text: str, i: int) -> tuple[str, int, int, int] | None:
                 j += 1
             if j >= n:
                 return None
-            parts.append(text[i + 1:j])
+            parts.append((False, text[i + 1:j], i, j + 1))
             span = span or (i + 1, j)
             i = j + 1
         else:
             m = _BARE_RE.match(text, i)
             if not m:
                 return None
-            parts.append(m.group(0))
+            parts.append((True, m.group(0), m.start(), m.end()))
             span = span or m.span()
             i = m.end()
         j = i
@@ -158,7 +181,20 @@ def _parse_value(text: str, i: int) -> tuple[str, int, int, int] | None:
         if j < n and text[j] == "#":
             i = j + 1
             continue
-        return "".join(parts), i, span[0], span[1]
+        return parts, i, span[0], span[1]
+
+
+def _parse_value(text: str, i: int) -> tuple[str, int, int, int] | None:
+    """Parse a field value at text[i]: braced, quoted, bare, joined with #.
+
+    Returns (value, end, value_start, value_end), where the value span covers
+    the first part's content inside its delimiters.
+    """
+    parsed = _parse_value_parts(text, i)
+    if parsed is None:
+        return None
+    parts, end, vs, ve = parsed
+    return "".join(chunk for _, chunk, _, _ in parts), end, vs, ve
 
 
 def _parse_fields(text: str, start: int, end: int) -> list[Field]:
@@ -253,6 +289,75 @@ def macro_blocks(text: str) -> list[tuple[str, str | None, str]]:
             blocks.append(("preamble", None, text[at:close]))
         i = close
     return blocks
+
+
+def string_definitions(text: str) -> dict[str, str]:
+    """Return @string macro definitions in `text`, expanded in file order."""
+    defs: dict[str, str] = {}
+    i = 0
+    while True:
+        at = text.find("@", i)
+        if at == -1:
+            break
+        head = _HEAD_RE.match(text, at)
+        if head is None or _commented(text, at):
+            i = at + 1
+            continue
+        close = _match_close(text, head.end(), head["open"])
+        if close is None:
+            i = head.end()
+            continue
+        if head["type"].lower() == "string":
+            m = _STRING_NAME_RE.match(text, head.end(), close - 1)
+            if m:
+                parsed = _parse_value_parts(text[:close - 1], m.end())
+                if parsed is not None:
+                    parts, _, _, _ = parsed
+                    defs[m["name"].lower()] = "".join(
+                        defs[chunk.lower()] if (is_bare and chunk.lower() in defs) else chunk
+                        for is_bare, chunk, _, _ in parts
+                    )
+        i = close
+    return defs
+
+
+def expand_strings(entry_text: str, strings: dict[str, str]) -> str:
+    """Expand bare @string macro tokens inside the first entry of `entry_text`."""
+    if not strings:
+        return entry_text
+    norm_strings = {k.lower(): v for k, v in strings.items()}
+    entry = first_entry(entry_text)
+    if entry is None:
+        return entry_text
+    for f in sorted(entry.fields, key=lambda field: field.start, reverse=True):
+        m = _NAME_RE.match(entry_text, entry.start + f.start, entry.end)
+        if not m:
+            continue
+        parsed = _parse_value_parts(entry_text[:entry.end], m.end())
+        if parsed is None:
+            continue
+        parts, vend, _, _ = parsed
+        if not any(is_bare and chunk.lower() in norm_strings for is_bare, chunk, _, _ in parts):
+            continue
+        all_resolved = all(
+            (not is_bare) or (chunk.lower() in norm_strings) or chunk.isdigit()
+            for is_bare, chunk, _, _ in parts
+        )
+        if all_resolved:
+            resolved = "".join(
+                norm_strings[chunk.lower()] if (is_bare and chunk.lower() in norm_strings) else chunk
+                for is_bare, chunk, _, _ in parts
+            )
+            entry_text = entry_text[:parts[0][2]] + _wrap_bib_value(resolved) + entry_text[vend:]
+        else:
+            for is_bare, chunk, pstart, pend in reversed(parts):
+                if is_bare and chunk.lower() in norm_strings:
+                    entry_text = (
+                        entry_text[:pstart]
+                        + _wrap_bib_value(norm_strings[chunk.lower()])
+                        + entry_text[pend:]
+                    )
+    return entry_text
 
 
 def entries(text: str) -> list[Entry]:
