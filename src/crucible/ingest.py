@@ -401,8 +401,8 @@ _BIBTEX_TRANSCRIPTIONS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\\j"), "j"),
     (re.compile(r"\\l"), "l"),
     (re.compile(r"\\L"), "L"),
-    (re.compile(r'\\"o|"o|\\o|\\oe'), "oe"),
-    (re.compile(r'\\"O|"O|\\O|\\OE'), "Oe"),
+    (re.compile(r'\\"o|"o|\\oe|\\o'), "oe"),
+    (re.compile(r'\\"O|"O|\\OE|\\O'), "Oe"),
     (re.compile(r'\\"s|"s|\\3'), "ss"),
     (re.compile(r'\\"u|"u'), "ue"),
     (re.compile(r'\\"U|"U'), "Ue"),
@@ -618,7 +618,22 @@ def _entry_org_ref_key(entry: bibtex_mod.Entry) -> str | None:
 class BibLibrary:
     """Index of BibTeX entries for matching ingested sources by cite key or DOI."""
 
-    def __init__(self, entries: list[bibtex_mod.Entry]):
+    def __init__(
+        self,
+        entries: list[bibtex_mod.Entry],
+        strings: dict[str, str] | None = None,
+    ):
+        if strings:
+            resolved_entries: list[bibtex_mod.Entry] = []
+            for entry in entries:
+                expanded = bibtex_mod.expand_strings(entry.text, strings)
+                if expanded != entry.text:
+                    reparsed = bibtex_mod.first_entry(expanded)
+                    resolved_entries.append(reparsed or entry)
+                else:
+                    resolved_entries.append(entry)
+            entries = resolved_entries
+
         self.entries = entries
         self._by_key: dict[str, bibtex_mod.Entry] = {}
         self._by_key_ci: dict[str, list[bibtex_mod.Entry]] = {}
@@ -635,7 +650,7 @@ class BibLibrary:
     @classmethod
     def from_text(cls, text: str) -> "BibLibrary":
         """Build a BibLibrary from raw BibTeX file contents."""
-        return cls(bibtex_mod.entries(text))
+        return cls(bibtex_mod.entries(text), strings=bibtex_mod.string_definitions(text))
 
     def _org_ref_index(self) -> dict[str, list[bibtex_mod.Entry]]:
         if self._by_org_ref_key is None:
@@ -1992,6 +2007,22 @@ def _doi_entry_matches_source(
     return True, None
 
 
+def _entry_conflicts_with_doi(entry: bibtex_mod.Entry, doi: str | None) -> bool:
+    """Whether `entry` carries a different normalized DOI than `doi`."""
+    entry_doi = _normalize_doi_key(entry.get("doi"))
+    target_doi = _normalize_doi_key(doi)
+    return bool(entry_doi and target_doi and entry_doi != target_doi)
+
+
+def _entry_conflicts_with_title(entry: bibtex_mod.Entry, title: str | None) -> bool:
+    """Whether `entry` carries a different title than `title`."""
+    cand_title = re.sub(r"<[^>]*>", "", entry.as_dict().get("title", ""))
+    target_title = re.sub(r"<[^>]*>", "", title or "")
+    cand_key = _title_key(cand_title)
+    target_key = _title_key(target_title)
+    return bool(cand_key and target_key and cand_key != target_key)
+
+
 def ingest_source(
     root: Path,
     db: CrucibleDB,
@@ -2038,6 +2069,11 @@ def ingest_source(
         if len(bibtex_mod.entries(bibtex)) > 1:
             raise ValueError("The --bibtex value holds more than one BibTeX entry; "
                              "pass exactly one entry per ingested source")
+        strings = bibtex_mod.string_definitions(bibtex)
+        if strings:
+            expanded = bibtex_mod.expand_strings(supplied_entry.text, strings)
+            if expanded != supplied_entry.text:
+                supplied_entry = bibtex_mod.first_entry(expanded) or supplied_entry
     date = validate_date(date)
 
     # If this exact file (same content hash) was already ingested, skip it:
@@ -2059,16 +2095,21 @@ def ingest_source(
     if shareable is None:
         shareable = source_type in ("notebook", "data")
 
-    # Stage 1a: match against a multi-entry --bibtex library by stem, explicit
-    # metadata org-ref key, or explicit --doi before checking restore/text.
+    # Stage 1a: match against a multi-entry --bibtex library by explicit --doi,
+    # stem, or explicit metadata org-ref key before checking restore/text.
     if supplied_entry is None and bibtex_library is not None:
-        supplied_entry = bibtex_library.match_key(source_path.stem)
+        if doi:
+            supplied_entry = bibtex_library.match_doi(doi)
+        if supplied_entry is None:
+            cand = bibtex_library.match_key(source_path.stem)
+            if cand is not None and not _entry_conflicts_with_doi(cand, doi):
+                supplied_entry = cand
         if supplied_entry is None and (authors or (title and date)):
             cand_key = _org_ref_cite_key(title or "", authors, date)
             if cand_key:
-                supplied_entry = bibtex_library.match_key(cand_key)
-        if supplied_entry is None and doi:
-            supplied_entry = bibtex_library.match_doi(doi)
+                cand = bibtex_library.match_key(cand_key)
+                if cand is not None and not _entry_conflicts_with_doi(cand, doi):
+                    supplied_entry = cand
 
     # A row that already holds the path this file would be stored at, while
     # the file itself is missing, is this source: on a fresh clone the
@@ -2101,8 +2142,10 @@ def ingest_source(
 
     # If no DOI was supplied, try to recover one from the document text so we
     # can fetch a complete, correctly-typed entry instead of a bare @misc.
+    # Skip when a library/user entry was already matched by key/metadata so an
+    # unverified citation DOI in the PDF text cannot attach to a DOI-less entry.
     doi_given = bool(doi)
-    if not doi and may_carry_own_doi(source_type, source_path):
+    if not doi and supplied_entry is None and may_carry_own_doi(source_type, source_path):
         doi = extract_doi_from_text(text)
 
     warnings: list[str] = []
@@ -2140,6 +2183,8 @@ def ingest_source(
         if fetched and bibtex_mod.first_entry(fetched) is not None:
             bib_entry = replace_cite_key(fetched, placeholder)
     known = _parse_bib_fields(bib_entry) if bib_entry else {}
+    if supplied_entry is not None and not doi_given:
+        doi = known.get("doi") or None
 
     # A DOI guessed from the text may be one the document cites rather than
     # its own. A web page or note keeps it only when its citation metadata
@@ -2171,7 +2216,11 @@ def ingest_source(
             known.get("date") or known.get("year") or None,
         )
         matched = bibtex_library.match_key(fetched_key) if fetched_key else None
-        if matched is not None:
+        if (
+            matched is not None
+            and not _entry_conflicts_with_doi(matched, doi or known.get("doi"))
+            and not _entry_conflicts_with_title(matched, known.get("title"))
+        ):
             supplied_entry = matched
             bib_entry = replace_cite_key(matched.text, placeholder)
             known = _parse_bib_fields(bib_entry)
