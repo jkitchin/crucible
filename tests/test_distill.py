@@ -50,7 +50,6 @@ def project(tmp_path, registry, monkeypatch):
     root = tmp_path / "kb"
     root.mkdir()
     monkeypatch.chdir(root)
-    monkeypatch.delenv("CRUCIBLE_AGENT", raising=False)
     r = CliRunner().invoke(cli, ["init", "--root", str(root)])
     assert r.exit_code == 0, r.output
     return root
@@ -126,10 +125,23 @@ def test_prompt_on_stdin(project, fake):
     assert f"Cite key: {key}" in (project / "agent-prompts.log").read_text()
 
 
-def test_agent_from_environment(project, fake, monkeypatch):
+def test_agent_from_config(project, fake):
+    from crucible import config as config_module
+
+    key = ingest(project, "notes.md", "# Notes\n\nSomething.\n")
+    cfg = config_module.config_path()
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(f'crucible_agent: "{fake()}"\n', encoding="utf-8")
+    r = CliRunner().invoke(cli, ["distill", key])
+    assert r.exit_code == 0, r.output
+
+
+def test_agent_ignores_environment(project, fake, monkeypatch):
     key = ingest(project, "notes.md", "# Notes\n\nSomething.\n")
     monkeypatch.setenv("CRUCIBLE_AGENT", fake())
-    assert CliRunner().invoke(cli, ["distill", key]).exit_code == 0
+    r = CliRunner().invoke(cli, ["distill", key, "--dry-run"])
+    assert r.exit_code == 0, r.output
+    assert "claude -p" in r.output
 
 
 def test_agent_that_writes_nothing_fails(project, fake):

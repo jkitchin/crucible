@@ -154,3 +154,28 @@ def set_bib_field_in(text, key, path):
     return bibtex.map_entries(
         text, lambda e: set_bib_field(e.text, "file", path) if e.key == key else e.text
     )
+
+
+def test_string_definitions_and_expand_strings():
+    text = (
+        '@string{jacs = "J. Am. Chem. Soc."}\n'
+        '@string(prefix = "Journal of ")\n'
+        '@string{jtest = prefix # "Testing"}\n'
+        '@article{a, title={Alpha {DFT}}, journal=JACS, note=jtest # " Notes", '
+        'other=jacs # unknown_macro, year=2024}\n'
+    )
+    defs = bibtex.string_definitions(text)
+    assert defs == {
+        "jacs": "J. Am. Chem. Soc.",
+        "prefix": "Journal of ",
+        "jtest": "Journal of Testing",
+    }
+    entry = bibtex.first_entry(text)
+    assert entry is not None
+    expanded = bibtex.expand_strings(entry.text, defs)
+    fields = _parse_bib_fields(expanded)
+    assert fields["journal"] == "J. Am. Chem. Soc."
+    assert fields["note"] == "Journal of Testing Notes"
+    assert fields["title"] == "Alpha {DFT}"
+    assert fields["year"] == "2024"
+    assert "other={J. Am. Chem. Soc.} # unknown_macro" in expanded or "{J. Am. Chem. Soc.} # unknown_macro" in expanded

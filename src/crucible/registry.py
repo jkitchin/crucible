@@ -29,10 +29,20 @@ def _lock_path() -> Path:
     return REGISTRY_DIR / "registry.json.lock"
 
 
+def _ensure_registry_dir() -> None:
+    """Create ~/.crucible/ and seed default crucible_config.yaml on first creation."""
+    existed = REGISTRY_DIR.exists()
+    REGISTRY_DIR.mkdir(parents=True, exist_ok=True)
+    if not existed:
+        from crucible.config import ensure_default_config
+
+        ensure_default_config()
+
+
 @contextmanager
 def _locked():
     """Hold the registry lock across a read-modify-write."""
-    REGISTRY_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_registry_dir()
     with FileLock(str(_lock_path()), timeout=10):
         yield
 
@@ -136,7 +146,7 @@ def _load() -> tuple[dict | None, str | None]:
 
 def _write_registry(data: dict) -> None:
     """Atomically write the registry (write to temp, then rename)."""
-    REGISTRY_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_registry_dir()
     fd, tmp_path = tempfile.mkstemp(
         dir=str(REGISTRY_DIR), suffix=".tmp", prefix="registry-"
     )
