@@ -19,6 +19,7 @@ CONFIG_FILENAME = "crucible_config.yaml"
 DEFAULTS: dict[str, str | None] = {
     "citekey": "default",
     "pdf2text_engine": "default",
+    "crucible_agent": "claude",
     "use_external_bibfile_as_reference": None,
     "add_to_central_bibfile": None,
     "central_pdf_repo": None,
@@ -41,6 +42,10 @@ citekey: "default"  # or 'org-ref'
 
 # set text extraction engine
 pdf2text_engine: "default"  # or 'markitdown'
+
+# set the agent used by `crucible distill` (preset: 'claude', 'codex', 'gemini',
+# or a command template with optional {prompt} placeholder)
+crucible_agent: "claude"
 
 # optional: external BibTeX file searched as a reference library during ingest
 # (similar to --bibtex @/path/to/file.bib; supports ~ and full paths).
@@ -224,6 +229,17 @@ def load_config() -> dict[str, str | None]:
                 file=sys.stderr,
             )
 
+    if "crucible_agent" in data and data["crucible_agent"] is not None:
+        raw_val = data["crucible_agent"]
+        if isinstance(raw_val, str) and raw_val.strip():
+            cfg["crucible_agent"] = raw_val.strip()
+        else:
+            print(
+                f"Warning: invalid crucible_agent {raw_val!r} in {path} "
+                f"(expected a non-empty string); using {DEFAULTS['crucible_agent']!r}.",
+                file=sys.stderr,
+            )
+
     for key in PATH_KEYS:
         if key not in data or data[key] is None:
             continue
@@ -260,6 +276,13 @@ def citekey_format() -> str:
 def pdf2text_engine() -> str:
     """Return the configured PDF text extraction engine ('default' or 'markitdown')."""
     val = load_config()["pdf2text_engine"]
+    assert val is not None
+    return val
+
+
+def crucible_agent() -> str:
+    """Return the configured distillation agent (preset or command template)."""
+    val = load_config()["crucible_agent"]
     assert val is not None
     return val
 
