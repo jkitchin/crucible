@@ -541,8 +541,9 @@ def init(root):
               help="Filename for stdin input (default: derived from title or timestamp)")
 @click.option("--distill", "then_distill", is_flag=True,
               help="Then distill the new sources with an agent (see `crucible distill`)")
-@click.option("--agent", envvar="CRUCIBLE_AGENT", default="claude",
-              show_envvar=True, help="The agent --distill runs (default: claude)")
+@click.option("--agent", default=None,
+              help="The agent --distill runs (default: crucible_agent from "
+                   "crucible_config.yaml, or claude)")
 def ingest(sources, title, source_type, shareable, url, date, author, doi, restore,
            bibtex, filename, then_distill, agent):
     """Ingest sources into Crucible.
@@ -654,6 +655,8 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
 
     if then_distill:
         from crucible.distill import describe_agent
+        if agent is None:
+            agent = config_module.crucible_agent()
         try:
             describe_agent(agent)
         except ValueError as e:
@@ -2824,7 +2827,7 @@ def _run_distill(root: Path, sources: list[dict], agent: str, dry_run: bool,
         except FileNotFoundError:
             raise click.ClickException(
                 f"Agent command not found: {argv[0]}. Install it, or choose "
-                "another with --agent or $CRUCIBLE_AGENT.")
+                "another with --agent or crucible_agent in crucible_config.yaml.")
         except subprocess.TimeoutExpired:
             failure = f"agent timed out after {timeout:g} s"
         except KeyboardInterrupt:
@@ -2857,10 +2860,9 @@ def _run_distill(root: Path, sources: list[dict], agent: str, dry_run: bool,
 @click.argument("sources", nargs=-1, shell_complete=_complete.source_keys)
 @click.option("--all", "all_undigested", is_flag=True,
               help="Distill every source no article cites yet")
-@click.option("--agent", envvar="CRUCIBLE_AGENT", default="claude",
-              show_default=True, show_envvar=True,
+@click.option("--agent", default=None,
               help="claude, codex, gemini, or a command template "
-                   "(see Agents above)")
+                   "(default: crucible_agent from crucible_config.yaml, or claude)")
 @click.option("--dry-run", "-n", is_flag=True,
               help="Show the sources and prompts without running the agent")
 @click.option("--yes", "-y", is_flag=True,
@@ -2904,6 +2906,8 @@ def distill(sources, all_undigested, agent, dry_run, yes, timeout):
 
     if not sources and not all_undigested:
         raise click.UsageError("Name the sources to distill, or pass --all.")
+    if agent is None:
+        agent = config_module.crucible_agent()
     try:
         shown_agent = describe_agent(agent)
     except ValueError as e:
