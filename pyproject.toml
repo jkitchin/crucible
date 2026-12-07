@@ -23,6 +23,7 @@ dependencies = [
     "click>=8.0",
     "filelock>=3.0",
     "libsql>=0.1.0",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
