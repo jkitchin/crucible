@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unicodedata
 from contextlib import nullcontext
@@ -25,6 +26,7 @@ from urllib.request import Request, urlopen
 from filelock import FileLock
 
 from crucible import bibtex as bibtex_mod
+from crucible import config as config_module
 from crucible.database import CrucibleDB
 from crucible.orgparse import comma_parts, parse_org_file, source_keys as split_source_keys
 from crucible.wikiwalk import wiki_article_files
@@ -128,7 +130,7 @@ def _extract_via_pandoc(path: Path, input_format: str) -> str:
     return ""
 
 
-def _extract_pdf(path: Path) -> str:
+def _extract_pdf_default(path: Path) -> str:
     """Extract text from PDF using pdftotext or pandoc fallback."""
     if shutil.which("pdftotext"):
         result = subprocess.run(
@@ -138,6 +140,59 @@ def _extract_pdf(path: Path) -> str:
         if result.returncode == 0:
             return result.stdout
     return _extract_via_pandoc(path, input_format="pdf")
+
+
+def _extract_pdf_markitdown(path: Path) -> str:
+    """Extract Markdown text from PDF using markitdown."""
+    exe = shutil.which("markitdown")
+    if exe:
+        try:
+            result = subprocess.run(
+                [exe, str(path)],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            print(
+                f"Warning: markitdown failed on {path} ({e}); no text extracted.",
+                file=sys.stderr,
+            )
+            return ""
+        if result.returncode == 0:
+            return result.stdout
+        err_lines = [line.strip() for line in (result.stderr or "").splitlines() if line.strip()]
+        detail = err_lines[-1] if err_lines else f"exit code {result.returncode}"
+        print(
+            f"Warning: markitdown failed on {path} ({detail}); no text extracted.",
+            file=sys.stderr,
+        )
+        return ""
+
+    try:
+        from markitdown import MarkItDown
+    except ImportError:
+        print(
+            "Warning: pdf2text_engine is 'markitdown', but markitdown is not installed; "
+            "no text extracted.",
+            file=sys.stderr,
+        )
+        return ""
+    try:
+        converted = MarkItDown().convert(str(path))
+        return getattr(converted, "text_content", "") or ""
+    except Exception as e:
+        print(
+            f"Warning: markitdown failed on {path} ({e}); no text extracted.",
+            file=sys.stderr,
+        )
+        return ""
+
+
+def _extract_pdf(path: Path) -> str:
+    """Extract text from PDF using the configured pdf2text_engine."""
+    if config_module.pdf2text_engine() == "markitdown":
+        return _extract_pdf_markitdown(path)
+    return _extract_pdf_default(path)
 
 
 def _extract_pptx(path: Path) -> str:
@@ -388,7 +443,6 @@ def validate_date(date: str | None) -> str | None:
     return date
 
 
-_ORG_REF_KEY_ENV = "ORG_REF_KEY_FORMAT"
 _ORG_REF_LOWER_CASE_WORDS = frozenset({
     "a", "an", "on", "and", "for", "the", "of", "in",
 })
@@ -418,11 +472,8 @@ _BIBTEX_TITLEWORD_IGNORE = re.compile(
 
 
 def _use_org_ref_key_format() -> bool:
-    """Whether ORG_REF_KEY_FORMAT is set to a truthy value."""
-    val = os.environ.get(_ORG_REF_KEY_ENV)
-    if val is None:
-        return False
-    return val.strip().lower() not in ("", "0", "false", "no")
+    """Whether citekey format is configured as 'org-ref' in crucible_config.yaml."""
+    return config_module.citekey_format() == "org-ref"
 
 
 def _bibtex_transcribe(text: str) -> str:
@@ -590,8 +641,9 @@ def generate_cite_key(title: str, authors: list[str] | None, date: str | None) -
     Falls back to title slug + year. Accented letters are transliterated
     (Müller -> muller).
 
-    When the ORG_REF_KEY_FORMAT environment variable is set, uses the org-ref
-    (orcb-key / bibtex-generate-autokey) format: name-year-titlewords.
+    When ``citekey: "org-ref"`` is set in ``~/.crucible/crucible_config.yaml``,
+    uses the org-ref (orcb-key / bibtex-generate-autokey) format:
+    name-year-titlewords.
     """
     if _use_org_ref_key_format():
         return _generate_cite_key_org_ref(title, authors, date)
@@ -893,7 +945,8 @@ def _disk_scan_files(root: Path) -> list[Path]:
     """The committed source files the disk scan indexes, in a stable order.
 
     Files in sources/notebooks/ and sources/data/, skipping hidden files and
-    extracted-text sidecars (a *.txt beside a non-txt file with its stem).
+    extracted-text sidecars (a *.txt beside a non-txt file with its stem, or
+    a *.md beside a *.pdf file with its stem).
     """
     files = []
     for subdir in (
@@ -905,10 +958,18 @@ def _disk_scan_files(root: Path) -> list[Path]:
         for path in sorted(subdir.rglob("*")):
             if not path.is_file() or path.name.startswith("."):
                 continue
-            if path.suffix.lower() == ".txt":
+            suffix = path.suffix.lower()
+            if suffix == ".txt":
                 siblings = [p for p in path.parent.glob(glob_escape(path.stem) + ".*")
                             if p != path and p.is_file()]
                 if siblings:
+                    continue
+            elif suffix == ".md":
+                pdf_siblings = [
+                    p for p in path.parent.glob(glob_escape(path.stem) + ".*")
+                    if p != path and p.is_file() and p.suffix.lower() == ".pdf"
+                ]
+                if pdf_siblings:
                     continue
             files.append(path)
     return files
@@ -1199,6 +1260,8 @@ def _release_unlisted_sources(root: Path, db, bib_keys: set[str]) -> None:
         new_md = {"cite_key": key if isinstance(key, str) else path.stem, "disk_scan": True}
         if "text_hash" in metadata:
             new_md["text_hash"] = metadata["text_hash"]
+        if "text_ext" in metadata:
+            new_md["text_ext"] = metadata["text_ext"]
         db.update_source(src["id"], **_disk_scan_fields(path, src["path"]), metadata=new_md)
 
 
@@ -1735,14 +1798,51 @@ def _keys_cited_in_wiki(root: Path) -> set[str]:
 
 
 def _sidecar_path(path: Path) -> Path:
-    """Where the extracted text of the stored file `path` goes: <stem>.txt,
-    or `path` itself for a .txt file, which is its own text.
+    """Where the extracted text of the stored file `path` goes: <stem>.md for
+    PDFs extracted with markitdown, <stem>.txt for other sources, or `path`
+    itself for a .txt file, which is its own text.
 
     The suffix is compared without case: NOTES.TXT and NOTES.txt are one
     file on a case-insensitive filesystem (macOS, Windows), so a sidecar
     beside NOTES.TXT would be the source itself.
     """
-    return path if path.suffix.lower() == ".txt" else path.with_suffix(".txt")
+    suffix = path.suffix.lower()
+    if suffix == ".txt":
+        return path
+    if suffix == ".pdf" and config_module.pdf2text_engine() == "markitdown":
+        return path.with_suffix(".md")
+    return path.with_suffix(".txt")
+
+
+def _candidate_sidecar_paths(path: Path) -> list[Path]:
+    """Sidecar paths that may hold the extracted text of `path`, preferred first."""
+    suffix = path.suffix.lower()
+    if suffix == ".txt":
+        return []
+    if suffix == ".pdf":
+        preferred = _sidecar_path(path)
+        alternate = path.with_suffix(".txt" if preferred.suffix.lower() == ".md" else ".md")
+        return [preferred, alternate]
+    return [path.with_suffix(".txt")]
+
+
+def _find_sidecar_path(path: Path, metadata: dict | None = None) -> Path | None:
+    """Locate an existing extracted-text sidecar for `path`, or None."""
+    if path.suffix.lower() == ".txt":
+        return path if path.exists() else None
+    candidates = _candidate_sidecar_paths(path)
+    if isinstance(metadata, dict):
+        text_ext = metadata.get("text_ext")
+        if isinstance(text_ext, str) and text_ext.startswith("."):
+            recorded = path.with_suffix(text_ext)
+            if recorded not in candidates:
+                candidates.insert(0, recorded)
+            else:
+                candidates = [recorded, *[c for c in candidates if c != recorded]]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
 
 
 # How many numbered names (<stem>_1, <stem>_2, ...) ingest tries before
@@ -1753,15 +1853,25 @@ _MAX_NAME_TRIES = 10000
 def _dest_taken(dest_path: Path) -> bool:
     """Whether storing a source at dest_path would collide with an existing file.
 
-    A source's text sidecar is <stem>.txt, so the name is taken if either
-    the file or its sidecar exists. A .txt source is also refused a name
-    that another file's sidecar would use (any <stem>.* sibling).
+    A source's text sidecar is <stem>.md (for markitdown PDFs) or <stem>.txt,
+    so the name is taken if either the file or its sidecar exists. A .txt
+    source is also refused a name that another file's sidecar would use (any
+    <stem>.* sibling), and a .md source is refused a name that a .pdf sibling's
+    sidecar would use.
     """
-    if dest_path.exists() or dest_path.with_suffix(".txt").exists():
+    sidecar = _sidecar_path(dest_path)
+    if dest_path.exists() or (sidecar != dest_path and sidecar.exists()):
         return True
-    if dest_path.suffix.lower() == ".txt":
+    suffix = dest_path.suffix.lower()
+    if suffix == ".txt":
         pattern = glob_escape(dest_path.stem) + ".*"
         return any(p.is_file() for p in dest_path.parent.glob(pattern))
+    if suffix == ".md":
+        pattern = glob_escape(dest_path.stem) + ".*"
+        return any(
+            p.is_file() and p.suffix.lower() == ".pdf"
+            for p in dest_path.parent.glob(pattern)
+        )
     return False
 
 
@@ -1865,13 +1975,13 @@ def _restore_mismatch(root: Path, src: dict, source_path: Path, source_type: str
                                                            front_matter=False)))}
     if row_title and row_title in file_titles:
         return None
-    sidecar = _sidecar_path(root / src["path"])
-    if text and sidecar != root / src["path"] and sidecar.is_file():
-        try:
-            if sidecar.read_text(encoding="utf-8", errors="replace") == text:
-                return None
-        except OSError:
-            pass
+    for sidecar in _candidate_sidecar_paths(root / src["path"]):
+        if text and sidecar.is_file():
+            try:
+                if sidecar.read_text(encoding="utf-8", errors="replace") == text:
+                    return None
+            except OSError:
+                pass
     if cited:
         return (f"{source_path.name} would be stored as {src['path']}, the missing "
                 f"file of source {key}. Its text has that source's DOI {cited}, but "
@@ -1942,12 +2052,18 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
         metadata = _source_metadata(src)
         if text is None:
             text = extract_text(source_path)
-        text_path = _sidecar_path(dest)
-        wrote_text = False
-        if text and text_path != dest and _claim(text_path, created):
-            atomic_write_text(text_path, text)
-            metadata["text_hash"] = file_sha256(text_path)
-            wrote_text = True
+        existing_sidecar = _find_sidecar_path(dest, metadata)
+        if existing_sidecar is not None:
+            text_path = existing_sidecar
+            wrote_text = False
+        else:
+            text_path = _sidecar_path(dest)
+            wrote_text = False
+            if text and text_path != dest and _claim(text_path, created):
+                atomic_write_text(text_path, text)
+                metadata["text_hash"] = file_sha256(text_path)
+                metadata["text_ext"] = text_path.suffix.lower()
+                wrote_text = True
         if not _from_disk_scan(src):
             # A disk-scan row is keyed by the scan, not by ingest.
             metadata["content_hash"] = content_hash
@@ -2327,7 +2443,7 @@ def ingest_source(
                     raise ValueError(
                         f"Cannot find a free name to store {source_path.name} in "
                         f"{dest_dir}: {stem}{suffix} and {_MAX_NAME_TRIES} numbered "
-                        "variants (and their .txt sidecars) are all taken"
+                        "variants (and their text sidecars) are all taken"
                     )
                 # A path a row holds is taken even when its file is missing.
                 if (not _dest_taken(dest_path)
@@ -2379,8 +2495,9 @@ def ingest_source(
                 # Register in database (store cite_key and content hash in metadata)
                 metadata = {"cite_key": cite_key, "content_hash": content_hash}
                 if write_sidecar:
-                    # Lets delete tell this sidecar from a user's own <stem>.txt.
+                    # Lets delete tell this sidecar from a user's own <stem>.txt/.md.
                     metadata["text_hash"] = file_sha256(text_path)
+                    metadata["text_ext"] = text_path.suffix.lower()
                 if doi:
                     metadata["doi"] = doi
                 source_id = _add_or_adopt_source(
