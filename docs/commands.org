@@ -102,7 +102,7 @@ fails is reported and skipped, and the rest are still ingested. A URL or
 | =--restore= | The file is the missing stored copy of the source with its name |
 | =-f=, =--filename TEXT= | Filename for stdin input |
 | =--distill= | Then distill the new sources (see =crucible distill=) |
-| =--agent TEXT= | The agent =--distill= runs (default: claude, or =$CRUCIBLE_AGENT=) |
+| =--agent TEXT= | The agent =--distill= runs (default: =crucible_agent= in =~/.crucible/crucible_config.yaml=, or =claude=) |
 
 Examples:
 
@@ -219,7 +219,7 @@ crucible distill [SOURCES...] [--all] [--agent AGENT] [-n] [-y] [--timeout SECON
 | Option | Description |
 |----------------+------------------------------------------------|
 | =--all= | Every source =crucible undigested= lists |
-| =--agent TEXT= | =claude=, =codex=, =gemini= or a command template (default: claude, or =$CRUCIBLE_AGENT=) |
+| =--agent TEXT= | =claude=, =codex=, =gemini= or a command template (default: =crucible_agent= in =~/.crucible/crucible_config.yaml=, or =claude=) |
 | =-n=, =--dry-run= | Show the sources and prompts without running the agent |
 | =-y=, =--yes= | Don't ask before distilling several sources |
 | =--timeout= | Give up on a source after this many seconds |
@@ -250,9 +250,12 @@ argument, and a template without it gets the prompt on stdin.
 #+BEGIN_SRC bash
 crucible distill smith2024
 crucible distill --all -y --agent codex
-export CRUCIBLE_AGENT='my-agent run --task {prompt}'
 crucible ingest paper.pdf --distill
 #+END_SRC
+
+To change the default agent, set =crucible_agent= in
+=~/.crucible/crucible_config.yaml= (for example,
+=crucible_agent: "my-agent run --task {prompt}"=).
 
 An unattended run skips the plan-and-approve step of an interactive
 session, which is why its articles are drafts: review them afterwards
