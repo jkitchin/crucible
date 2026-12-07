@@ -48,6 +48,9 @@ class TestConfigCreationAndPreservation:
         assert config_module.load_config() == {
             "citekey": "default",
             "pdf2text_engine": "default",
+            "use_external_bibfile_as_reference": None,
+            "add_to_central_bibfile": None,
+            "central_pdf_repo": None,
         }
 
     def test_init_install_and_update_create_and_preserve_config(self, tmp_path, registry, monkeypatch):
@@ -104,6 +107,9 @@ class TestConfigLoading:
         assert config_module.load_config() == {
             "citekey": "default",
             "pdf2text_engine": "default",
+            "use_external_bibfile_as_reference": None,
+            "add_to_central_bibfile": None,
+            "central_pdf_repo": None,
         }
         assert not cfg.exists()
         assert capsys.readouterr().err == ""
@@ -121,11 +127,11 @@ class TestConfigLoading:
     @pytest.mark.parametrize(
         "content,expected",
         [
-            ("", {"citekey": "default", "pdf2text_engine": "default"}),
-            ("# only comments\n\n# more comments\n", {"citekey": "default", "pdf2text_engine": "default"}),
-            ('citekey: "org-ref"\n', {"citekey": "org-ref", "pdf2text_engine": "default"}),
-            ("pdf2text_engine: markitdown\n", {"citekey": "default", "pdf2text_engine": "markitdown"}),
-            ("citekey:\npdf2text_engine: null\n", {"citekey": "default", "pdf2text_engine": "default"}),
+            ("", {**config_module.DEFAULTS}),
+            ("# only comments\n\n# more comments\n", {**config_module.DEFAULTS}),
+            ('citekey: "org-ref"\n', {**config_module.DEFAULTS, "citekey": "org-ref"}),
+            ("pdf2text_engine: markitdown\n", {**config_module.DEFAULTS, "pdf2text_engine": "markitdown"}),
+            ("citekey:\npdf2text_engine: null\n", {**config_module.DEFAULTS}),
         ],
     )
     def test_partial_or_empty_config_uses_defaults_silently(self, registry, capsys, content, expected):
@@ -149,6 +155,9 @@ class TestConfigLoading:
         assert config_module.load_config() == {
             "citekey": "default",
             "pdf2text_engine": "default",
+            "use_external_bibfile_as_reference": None,
+            "add_to_central_bibfile": None,
+            "central_pdf_repo": None,
         }
         assert "Warning:" in capsys.readouterr().err
 
@@ -164,6 +173,7 @@ class TestConfigLoading:
             "...\n",
         )
         assert config_module.load_config() == {
+            **config_module.DEFAULTS,
             "citekey": "org-ref",
             "pdf2text_engine": "markitdown",
         }
@@ -192,6 +202,9 @@ class TestConfigLoading:
         assert config_module.load_config() == {
             "citekey": "default",
             "pdf2text_engine": "default",
+            "use_external_bibfile_as_reference": None,
+            "add_to_central_bibfile": None,
+            "central_pdf_repo": None,
         }
         assert "Warning:" in capsys.readouterr().err
 
