@@ -686,23 +686,47 @@ class BibLibrary:
                     resolved_entries.append(entry)
             entries = resolved_entries
 
-        self.entries = entries
+        self.entries = list(entries)
+        self._rebuild_indices()
+
+    def _rebuild_indices(self) -> None:
         self._by_key: dict[str, bibtex_mod.Entry] = {}
         self._by_key_ci: dict[str, list[bibtex_mod.Entry]] = {}
         self._by_doi: dict[str, list[bibtex_mod.Entry]] = {}
+        self._by_sha256: dict[str, list[bibtex_mod.Entry]] = {}
+        self._by_file_realpath: dict[str, list[bibtex_mod.Entry]] = {}
         self._by_org_ref_key: dict[str, list[bibtex_mod.Entry]] | None = None
 
-        for entry in entries:
+        for entry in self.entries:
             self._by_key.setdefault(entry.key, entry)
             self._by_key_ci.setdefault(entry.key.casefold(), []).append(entry)
             norm_doi = _normalize_doi_key(entry.get("doi"))
             if norm_doi:
                 self._by_doi.setdefault(norm_doi, []).append(entry)
+            sha = (entry.get("sha256") or "").strip().lower()
+            if sha:
+                self._by_sha256.setdefault(sha, []).append(entry)
+            for field_name in ("central_pdf", "file"):
+                raw = (entry.get(field_name) or "").strip()
+                if raw and (raw.startswith("~") or os.path.isabs(raw)):
+                    real = os.path.realpath(os.path.expanduser(raw))
+                    self._by_file_realpath.setdefault(real, []).append(entry)
 
     @classmethod
     def from_text(cls, text: str) -> "BibLibrary":
         """Build a BibLibrary from raw BibTeX file contents."""
         return cls(bibtex_mod.entries(text), strings=bibtex_mod.string_definitions(text))
+
+    def drop_entry(self, target: bibtex_mod.Entry) -> None:
+        """Remove `target` from this library and refresh lookup indices."""
+        before = len(self.entries)
+        self.entries = [e for e in self.entries if e is not target]
+        if len(self.entries) == before:
+            self.entries = [
+                e for e in self.entries
+                if not (e.key == target.key and e.text == target.text)
+            ]
+        self._rebuild_indices()
 
     def _org_ref_index(self) -> dict[str, list[bibtex_mod.Entry]]:
         if self._by_org_ref_key is None:
@@ -734,6 +758,20 @@ class BibLibrary:
         if not norm:
             return None
         matches = self._by_doi.get(norm, [])
+        return matches[0] if len(matches) == 1 else None
+
+    def match_sha256(self, content_hash: str) -> bibtex_mod.Entry | None:
+        """Match a unique entry by SHA-256 content hash."""
+        norm = (content_hash or "").strip().lower()
+        if not norm:
+            return None
+        matches = self._by_sha256.get(norm, [])
+        return matches[0] if len(matches) == 1 else None
+
+    def match_file_path(self, path: Path) -> bibtex_mod.Entry | None:
+        """Match a unique entry by resolved file/central_pdf path."""
+        real = os.path.realpath(path)
+        matches = self._by_file_realpath.get(real, [])
         return matches[0] if len(matches) == 1 else None
 
 
@@ -1534,6 +1572,15 @@ def bib_has_key(text: str, cite_key: str) -> bool:
 _BIB_LOCKS: dict[str, FileLock] = {}
 
 
+def _bib_lock_for_path(bib_path: Path) -> FileLock:
+    """Return the re-entrant FileLock for an arbitrary BibTeX file."""
+    lock_path = os.path.abspath(bib_path.with_name(bib_path.name + ".lock"))
+    lock = _BIB_LOCKS.get(lock_path)
+    if lock is None:
+        lock = _BIB_LOCKS[lock_path] = FileLock(lock_path, timeout=10)
+    return lock
+
+
 def _bib_lock(root: Path) -> FileLock:
     """The lock on root's references.bib, one object per lock file.
 
@@ -1547,11 +1594,24 @@ def _bib_lock(root: Path) -> FileLock:
     appends its entry and adds its row, so a sync never sees one without
     the other.
     """
-    lock_path = os.path.abspath(root / CRUCIBLE_DIR / "references.bib.lock")
-    lock = _BIB_LOCKS.get(lock_path)
-    if lock is None:
-        lock = _BIB_LOCKS[lock_path] = FileLock(lock_path, timeout=10)
-    return lock
+    return _bib_lock_for_path(root / CRUCIBLE_DIR / "references.bib")
+
+
+def read_bibtex_export(path: Path) -> str:
+    """A BibTeX file's text: UTF-8, else the encoding its `% Encoding:` line
+    names (JabRef writes one), else Windows-1252, which decodes any bytes."""
+    data = path.read_bytes()
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    m = re.search(rb"^%\s*Encoding:\s*([\w.-]+)", data, re.MULTILINE | re.IGNORECASE)
+    if m:
+        try:
+            return data.decode(m.group(1).decode("ascii"))
+        except (LookupError, UnicodeDecodeError):
+            pass
+    return data.decode("cp1252", errors="replace")
 
 
 def read_bib_text(bib_path: Path) -> str:
@@ -1564,6 +1624,225 @@ def read_bib_text(bib_path: Path) -> str:
 def write_bib_text(bib_path: Path, text: str) -> None:
     """Write text read by read_bib_text (plus new entries) atomically."""
     atomic_write_text(bib_path, text, errors="surrogateescape")
+
+
+_CENTRAL_ONLY_FIELDS = ("central_pdf", "crucibles")
+
+
+def _strip_central_bib_fields(entry_text: str) -> str:
+    """Remove central-bib-only custom fields before writing a local bib entry."""
+    for name in _CENTRAL_ONLY_FIELDS:
+        entry_text = bibtex_mod.remove_field(entry_text, name)
+    return entry_text
+
+
+def _find_entry_by_key_ci(entries: list[bibtex_mod.Entry], cite_key: str) -> bibtex_mod.Entry | None:
+    """Return the first exact or case-insensitive matching entry for `cite_key`."""
+    for entry in entries:
+        if entry.key == cite_key:
+            return entry
+    target = cite_key.casefold()
+    for entry in entries:
+        if entry.key.casefold() == target:
+            return entry
+    return None
+
+
+def _same_central_source(
+    existing: bibtex_mod.Entry,
+    *,
+    content_hash: str,
+    source_path: Path,
+    doi: str | None,
+    title: str | None,
+    central_bib_path: Path,
+) -> bool:
+    """Whether an existing central bibfile entry describes the same source."""
+    existing_sha = (existing.get("sha256") or "").strip().lower()
+    if existing_sha:
+        return existing_sha == content_hash.lower()
+
+    existing_file = (existing.get("central_pdf") or existing.get("file") or "").strip()
+    if existing_file:
+        candidate = Path(os.path.expanduser(existing_file))
+        if not candidate.is_absolute():
+            candidate = central_bib_path.parent / candidate
+        if candidate.is_file():
+            return (
+                os.path.realpath(candidate) == os.path.realpath(source_path)
+                or file_sha256(candidate) == content_hash
+            )
+
+    if doi and existing.get("doi"):
+        return _norm_doi(existing.get("doi")) == _norm_doi(doi)
+    if title and existing.as_dict().get("title"):
+        return _title_key(existing.as_dict().get("title", "")) == _title_key(title)
+    return False
+
+
+def _check_central_bib_conflict(
+    central_bib_path: Path,
+    cite_key: str,
+    *,
+    content_hash: str,
+    source_path: Path,
+    doi: str | None,
+    title: str | None,
+) -> bibtex_mod.Entry | None:
+    """Check whether `cite_key` in `central_bib_path` collides with another source.
+
+    Returns the existing matching Entry if it describes the same source, None if
+    absent, or raises ValueError if `cite_key` belongs to a different source.
+    """
+    if not central_bib_path.exists():
+        return None
+    entries = bibtex_mod.entries(read_bib_text(central_bib_path))
+    existing = _find_entry_by_key_ci(entries, cite_key)
+    if existing is None:
+        return None
+    if _same_central_source(
+        existing,
+        content_hash=content_hash,
+        source_path=source_path,
+        doi=doi,
+        title=title,
+        central_bib_path=central_bib_path,
+    ):
+        return existing
+    raise ValueError(
+        f"Duplicate cite key '{cite_key}': an entry for a different source already "
+        f"exists in {central_bib_path}. Leaving {source_path} untouched. "
+        f"Please amend the cite key in {central_bib_path} and retry."
+    )
+
+
+def _merge_crucible_paths(existing_value: str | None, crucible_root: Path) -> str:
+    """Merge `crucible_root` into a semicolon-separated `crucibles` field value."""
+    paths: list[str] = []
+    seen_real: set[str] = set()
+    for part in (existing_value or "").split(";"):
+        p = part.strip()
+        if not p:
+            continue
+        real = os.path.realpath(os.path.expanduser(p))
+        if real not in seen_real:
+            seen_real.add(real)
+            paths.append(p)
+    current = str(crucible_root.resolve())
+    current_real = os.path.realpath(current)
+    if current_real not in seen_real:
+        paths.append(current)
+    return "; ".join(paths)
+
+
+def upsert_central_bib_entry(
+    central_bib_path: Path,
+    cite_key: str,
+    bib_entry: str,
+    *,
+    abs_file_path: Path,
+    central_pdf_path: Path | None,
+    crucible_root: Path,
+    content_hash: str,
+    source_path: Path,
+    doi: str | None = None,
+    title: str | None = None,
+) -> None:
+    """Insert or replace an entry in `central_bib_path`, merging `crucibles` paths."""
+    central_bib_path.parent.mkdir(parents=True, exist_ok=True)
+    with _bib_lock_for_path(central_bib_path):
+        existing = _check_central_bib_conflict(
+            central_bib_path,
+            cite_key,
+            content_hash=content_hash,
+            source_path=source_path,
+            doi=doi,
+            title=title,
+        )
+        central_entry = replace_cite_key(bib_entry, cite_key)
+        central_entry = set_bib_field(central_entry, "file", str(abs_file_path))
+        central_entry = set_bib_field(central_entry, "sha256", content_hash)
+        if central_pdf_path is not None:
+            central_entry = set_bib_field(central_entry, "central_pdf", str(central_pdf_path))
+        else:
+            central_entry = bibtex_mod.remove_field(central_entry, "central_pdf")
+        merged_crucibles = _merge_crucible_paths(
+            existing.get("crucibles") if existing is not None else None,
+            crucible_root,
+        )
+        central_entry = set_bib_field(central_entry, "crucibles", merged_crucibles)
+
+        if central_bib_path.exists():
+            text = read_bib_text(central_bib_path)
+            if existing is not None:
+                replaced = False
+
+                def repl(entry: bibtex_mod.Entry) -> str:
+                    nonlocal replaced
+                    if (
+                        not replaced
+                        and entry.start == existing.start
+                        and entry.end == existing.end
+                    ):
+                        replaced = True
+                        return central_entry
+                    return entry.text
+
+                new_text = bibtex_mod.map_entries(text, repl)
+                if not replaced:
+                    new_text = text.rstrip() + "\n\n" + central_entry + "\n"
+            elif text.strip():
+                new_text = text.rstrip() + "\n\n" + central_entry + "\n"
+            else:
+                new_text = central_entry + "\n"
+        else:
+            new_text = central_entry + "\n"
+
+        write_bib_text(central_bib_path, new_text)
+
+
+def remove_bib_entry_by_key(
+    bib_path: Path,
+    entry_key: str,
+    *,
+    expected_text: str | None = None,
+) -> bool:
+    """Remove a single BibTeX entry matching `entry_key` from `bib_path`."""
+    if not bib_path.exists():
+        return False
+    with _bib_lock_for_path(bib_path):
+        if not bib_path.exists():
+            return False
+        text = read_bib_text(bib_path)
+        matches = [e for e in bibtex_mod.entries(text) if e.key == entry_key]
+        if not matches:
+            return False
+        target = matches[0]
+        if len(matches) > 1 and expected_text is not None:
+            want = expected_text.strip()
+            for m in matches:
+                if m.text.strip() == want:
+                    target = m
+                    break
+        removed = False
+
+        def repl(entry: bibtex_mod.Entry) -> str:
+            nonlocal removed
+            if not removed and entry.start == target.start and entry.end == target.end:
+                removed = True
+                return ""
+            return entry.text
+
+        new_text = bibtex_mod.map_entries(text, repl)
+        if not removed:
+            return False
+        new_text = re.sub(r"\n{3,}", "\n\n", new_text).lstrip("\n")
+        if new_text and not new_text.endswith("\n"):
+            new_text += "\n"
+        if not new_text.strip():
+            new_text = ""
+        write_bib_text(bib_path, new_text)
+        return True
 
 
 def _append_bib_unlocked(root: Path, entry: str, cite_key: str) -> bool:
@@ -1729,6 +2008,18 @@ def _find_duplicate_source(db: CrucibleDB, root: Path, content_hash: str,
     return missing
 
 
+def _local_used_keys(db: CrucibleDB, root: Path | None = None) -> set[str]:
+    """Cite keys currently claimed by DB sources, references.bib, or wiki articles."""
+    used = {
+        k for src in db.list_sources()
+        if (k := _source_metadata(src).get("cite_key"))
+    }
+    if root is not None:
+        used.update(e["cite_key"] for e in parse_bib_file(root / CRUCIBLE_DIR / "references.bib"))
+        used.update(_keys_cited_in_wiki(root))
+    return used
+
+
 def _unique_cite_key(base: str, db: CrucibleDB, root: Path | None = None) -> str:
     """Return ``base``, or a suffixed variant, that no source or bib entry uses.
 
@@ -1741,13 +2032,7 @@ def _unique_cite_key(base: str, db: CrucibleDB, root: Path | None = None) -> str
     paper whose entry was removed still cites its key, and a new source
     under that key would silently become what the summary describes.
     """
-    used = {
-        k for src in db.list_sources()
-        if (k := _source_metadata(src).get("cite_key"))
-    }
-    if root is not None:
-        used.update(e["cite_key"] for e in parse_bib_file(root / CRUCIBLE_DIR / "references.bib"))
-        used.update(_keys_cited_in_wiki(root))
+    used = _local_used_keys(db, root)
     if base not in used:
         return base
     for suffix in "abcdefghijklmnopqrstuvwxyz":
@@ -1826,10 +2111,15 @@ def _candidate_sidecar_paths(path: Path) -> list[Path]:
     return [path.with_suffix(".txt")]
 
 
-def _find_sidecar_path(path: Path, metadata: dict | None = None) -> Path | None:
+def _find_sidecar_path(
+    path: Path, metadata: dict | None = None, *, include_dangling: bool = False
+) -> Path | None:
     """Locate an existing extracted-text sidecar for `path`, or None."""
+    def found(p: Path) -> bool:
+        return p.exists() or (include_dangling and p.is_symlink())
+
     if path.suffix.lower() == ".txt":
-        return path if path.exists() else None
+        return path if found(path) else None
     candidates = _candidate_sidecar_paths(path)
     if isinstance(metadata, dict):
         text_ext = metadata.get("text_ext")
@@ -1840,7 +2130,7 @@ def _find_sidecar_path(path: Path, metadata: dict | None = None) -> Path | None:
             else:
                 candidates = [recorded, *[c for c in candidates if c != recorded]]
     for candidate in candidates:
-        if candidate.exists():
+        if found(candidate):
             return candidate
     return None
 
@@ -1854,22 +2144,26 @@ def _dest_taken(dest_path: Path) -> bool:
     """Whether storing a source at dest_path would collide with an existing file.
 
     A source's text sidecar is <stem>.md (for markitdown PDFs) or <stem>.txt,
-    so the name is taken if either the file or its sidecar exists. A .txt
-    source is also refused a name that another file's sidecar would use (any
-    <stem>.* sibling), and a .md source is refused a name that a .pdf sibling's
-    sidecar would use.
+    so the name is taken if either the file or its sidecar exists (or is a
+    symlink). A .txt source is also refused a name that another file's
+    sidecar would use (any <stem>.* sibling), and a .md source is refused a
+    name that a .pdf sibling's sidecar would use.
     """
     sidecar = _sidecar_path(dest_path)
-    if dest_path.exists() or (sidecar != dest_path and sidecar.exists()):
+    if (
+        dest_path.exists()
+        or dest_path.is_symlink()
+        or (sidecar != dest_path and (sidecar.exists() or sidecar.is_symlink()))
+    ):
         return True
     suffix = dest_path.suffix.lower()
     if suffix == ".txt":
         pattern = glob_escape(dest_path.stem) + ".*"
-        return any(p.is_file() for p in dest_path.parent.glob(pattern))
+        return any(p.is_file() or p.is_symlink() for p in dest_path.parent.glob(pattern))
     if suffix == ".md":
         pattern = glob_escape(dest_path.stem) + ".*"
         return any(
-            p.is_file() and p.suffix.lower() == ".pdf"
+            (p.is_file() or p.is_symlink()) and p.suffix.lower() == ".pdf"
             for p in dest_path.parent.glob(pattern)
         )
     return False
@@ -1884,6 +2178,23 @@ def _claim(path: Path, created: list[Path]) -> bool:
         return False
     created.append(path)
     return True
+
+
+def _claim_symlink(link_path: Path, target: Path, created: list[Path]) -> bool:
+    """Create symlink link_path -> target exclusively; record in created if created."""
+    try:
+        os.symlink(str(target), str(link_path))
+    except FileExistsError:
+        return False
+    created.append(link_path)
+    return True
+
+
+def _central_sidecar_path(central_pdf_repo: Path, cite_key: str, ext: str) -> Path:
+    """Return the central sidecar path under `central_pdf_repo` for `cite_key`."""
+    clean_ext = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+    subdir = "markdown" if clean_ext == ".md" else "text"
+    return central_pdf_repo / subdir / f"{cite_key}{clean_ext}"
 
 
 def _source_result(root: Path, src: dict, **extra) -> dict:
@@ -2014,14 +2325,16 @@ def _add_or_adopt_source(db: CrucibleDB, cite_key: str, **fields) -> int:
 
 
 def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
-                    content_hash: str, text: str | None = None) -> dict:
+                    content_hash: str, text: str | None = None,
+                    orig_path: Path | None = None) -> dict:
     """Put source_path back as the missing stored file of the existing row src.
 
     This is the same source: on a fresh clone the gitignored external copy
     is absent and its row was rebuilt from the bib entry, or the stored file
     was deleted. The row keeps its id, cite key and article links and the
     bib entry is left alone; the file (and its text sidecar, unless one is
-    there) is copied back and the content hash recorded.
+    there) is copied back (or symlinked from central_pdf_repo) and the
+    content hash recorded.
     """
     # The row keeps its cite key and leaves the bibliography alone, so the
     # key must have an entry there: a row whose entry is gone (left by an
@@ -2040,14 +2353,72 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
             )
     dest = root / src["path"]
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() or dest.is_symlink():
+        return _source_result(root, src, duplicate=True)
+
+    _, central_bib_path, central_pdf_repo = config_module.validate_central_config()
+    effective_orig = orig_path or source_path
+    use_central_pdf = bool(
+        central_pdf_repo is not None
+        and not src.get("shareable")
+        and source_path.suffix.lower() == ".pdf"
+        and not effective_orig.is_relative_to(Path(os.path.abspath(root / CRUCIBLE_DIR)))
+    )
+    central_pdf_target: Path | None = None
+    need_write_central_pdf = False
+    move_original = False
+    if use_central_pdf:
+        assert central_pdf_repo is not None
+        central_pdf_repo.mkdir(parents=True, exist_ok=True)
+        if source_path.resolve().is_relative_to(central_pdf_repo.resolve()):
+            central_pdf_target = source_path.resolve()
+        else:
+            central_pdf_target = central_pdf_repo / _storage_name(effective_orig.name)
+            if central_pdf_target.exists() or central_pdf_target.is_symlink():
+                if (
+                    central_pdf_target.is_file()
+                    and file_sha256(central_pdf_target) == content_hash
+                ):
+                    need_write_central_pdf = False
+                else:
+                    raise ValueError(
+                        f"Name collision in central PDF repository: {central_pdf_target} "
+                        f"already exists with different content. Leaving {effective_orig} "
+                        f"untouched. Rename the file or resolve the collision in "
+                        f"{central_pdf_repo} and retry."
+                    )
+            else:
+                need_write_central_pdf = True
+                move_original = not effective_orig.is_symlink()
+
     created: list[Path] = []
     try:
-        if not _claim(dest, created):
-            # Restored meanwhile (another ingest): nothing to do.
-            return _source_result(root, src, duplicate=True)
-        with open(source_path, "rb") as fin, open(dest, "wb") as fout:
-            shutil.copyfileobj(fin, fout)
-        shutil.copystat(source_path, dest)
+        if use_central_pdf:
+            assert central_pdf_target is not None
+            assert central_pdf_repo is not None
+            if need_write_central_pdf:
+                if not _claim(central_pdf_target, created):
+                    raise ValueError(
+                        f"Name collision in central PDF repository: {central_pdf_target} "
+                        "appeared while restoring."
+                    )
+                with open(source_path, "rb") as fin, open(central_pdf_target, "wb") as fout:
+                    shutil.copyfileobj(fin, fout)
+                shutil.copystat(source_path, central_pdf_target)
+            if not _claim_symlink(dest, central_pdf_target.resolve(), created):
+                for path in reversed(created):
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                return _source_result(root, src, duplicate=True)
+        else:
+            if not _claim(dest, created):
+                # Restored meanwhile (another ingest): nothing to do.
+                return _source_result(root, src, duplicate=True)
+            with open(source_path, "rb") as fin, open(dest, "wb") as fout:
+                shutil.copyfileobj(fin, fout)
+            shutil.copystat(source_path, dest)
 
         metadata = _source_metadata(src)
         if text is None:
@@ -2059,11 +2430,26 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
         else:
             text_path = _sidecar_path(dest)
             wrote_text = False
-            if text and text_path != dest and _claim(text_path, created):
-                atomic_write_text(text_path, text)
-                metadata["text_hash"] = file_sha256(text_path)
-                metadata["text_ext"] = text_path.suffix.lower()
-                wrote_text = True
+            if text and text_path != dest:
+                if use_central_pdf:
+                    assert central_pdf_repo is not None
+                    sidecar_key = key if isinstance(key, str) and key else dest.stem
+                    central_sidecar_target = _central_sidecar_path(
+                        central_pdf_repo, sidecar_key, text_path.suffix.lower()
+                    )
+                    if not central_sidecar_target.exists():
+                        central_sidecar_target.parent.mkdir(parents=True, exist_ok=True)
+                        if _claim(central_sidecar_target, created):
+                            atomic_write_text(central_sidecar_target, text)
+                    if _claim_symlink(text_path, central_sidecar_target.resolve(), created):
+                        metadata["text_hash"] = file_sha256(text_path)
+                        metadata["text_ext"] = text_path.suffix.lower()
+                        wrote_text = True
+                elif _claim(text_path, created):
+                    atomic_write_text(text_path, text)
+                    metadata["text_hash"] = file_sha256(text_path)
+                    metadata["text_ext"] = text_path.suffix.lower()
+                    wrote_text = True
         if not _from_disk_scan(src):
             # A disk-scan row is keyed by the scan, not by ingest.
             metadata["content_hash"] = content_hash
@@ -2075,6 +2461,17 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
             except OSError:
                 pass
         raise
+
+    warnings = [(f"restored the missing stored file of existing source {key} "
+                 f"({src['path']}); its bib entry is unchanged")]
+    if move_original:
+        try:
+            effective_orig.unlink()
+        except OSError as e:
+            warnings.append(
+                f"Stored in central PDF repo at {central_pdf_target}, but could not "
+                f"remove original file {effective_orig}: {e}"
+            )
 
     if text_path == dest:
         text_out = str(dest)
@@ -2089,8 +2486,7 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
         text_length=len(text),
         duplicate=False,
         restored=True,
-        warnings=[(f"restored the missing stored file of existing source {key} "
-                   f"({src['path']}); its bib entry is unchanged")],
+        warnings=warnings,
     )
 
 
@@ -2139,6 +2535,62 @@ def _entry_conflicts_with_title(entry: bibtex_mod.Entry, title: str | None) -> b
     return bool(cand_key and target_key and cand_key != target_key)
 
 
+def _entry_conflicts_with_content(
+    entry: bibtex_mod.Entry,
+    content_hash: str,
+    bib_path: Path | None = None,
+) -> bool:
+    """Whether `entry` carries a recorded hash or file belonging to other bytes."""
+    sha = (entry.get("sha256") or "").strip().lower()
+    if sha:
+        return sha != content_hash.lower()
+    raw_file = (entry.get("central_pdf") or entry.get("file") or "").strip()
+    if raw_file:
+        candidate = Path(os.path.expanduser(raw_file))
+        if not candidate.is_absolute() and bib_path is not None:
+            candidate = bib_path.parent / candidate
+        if candidate.is_file():
+            return file_sha256(candidate) != content_hash
+    return False
+
+
+def _match_library_stage1a(
+    library: BibLibrary,
+    source_path: Path,
+    doi: str | None,
+    title: str | None,
+    authors: list[str] | None,
+    date: str | None,
+    *,
+    content_hash: str | None = None,
+    bib_path: Path | None = None,
+) -> bibtex_mod.Entry | None:
+    """Match an entry in `library` by DOI, filename stem, or metadata org-ref key."""
+    def acceptable(cand: bibtex_mod.Entry | None) -> bool:
+        if cand is None or _entry_conflicts_with_doi(cand, doi):
+            return False
+        if content_hash is not None and _entry_conflicts_with_content(cand, content_hash, bib_path):
+            return False
+        return True
+
+    if doi:
+        cand = library.match_doi(doi)
+        if cand is not None and (
+            content_hash is None or not _entry_conflicts_with_content(cand, content_hash, bib_path)
+        ):
+            return cand
+    cand = library.match_key(source_path.stem)
+    if acceptable(cand):
+        return cand
+    if authors or (title and date):
+        cand_key = _org_ref_cite_key(title or "", authors, date)
+        if cand_key:
+            cand = library.match_key(cand_key)
+            if acceptable(cand):
+                return cand
+    return None
+
+
 def ingest_source(
     root: Path,
     db: CrucibleDB,
@@ -2154,6 +2606,9 @@ def ingest_source(
     restore: bool = False,
     key_base: str | None = None,
     bibtex_library: BibLibrary | None = None,
+    from_url: bool = False,
+    from_record: bool = False,
+    ref_bib_path: Path | None = None,
 ) -> dict:
     """Ingest a source file into Crucible.
 
@@ -2167,6 +2622,7 @@ def ingest_source(
 
     Returns a dict with source_id, stored_path, extracted_text_path, cite_key, and metadata.
     """
+    orig_path = Path(os.path.abspath(source_path))
     source_path = source_path.resolve()
     if not source_path.exists():
         raise FileNotFoundError(f"Source not found: {source_path}")
@@ -2192,6 +2648,25 @@ def ingest_source(
                 supplied_entry = bibtex_mod.first_entry(expanded) or supplied_entry
     date = validate_date(date)
 
+    if from_record:
+        ref_bib_cfg = central_bib_path = central_pdf_repo = None
+    else:
+        ref_bib_cfg, central_bib_path, central_pdf_repo = config_module.validate_central_config()
+        if bibtex is None and bibtex_library is None and ref_bib_cfg is not None:
+            if ref_bib_cfg.is_file():
+                bibtex_library = BibLibrary.from_text(read_bibtex_export(ref_bib_cfg))
+                ref_bib_path = ref_bib_cfg
+            else:
+                print(
+                    f"Warning: use_external_bibfile_as_reference not found: {ref_bib_cfg}; "
+                    "falling back to default ingest",
+                    file=sys.stderr,
+                )
+
+    central_bib_library = None
+    if not from_record and central_bib_path is not None and central_bib_path.is_file():
+        central_bib_library = BibLibrary.from_text(read_bibtex_export(central_bib_path))
+
     # If this exact file (same content hash) was already ingested, skip it:
     # don't copy, append bib, or add a duplicate DB row. Return the existing
     # source so callers can report it.
@@ -2200,7 +2675,9 @@ def ingest_source(
                                       size=source_path.stat().st_size)
     if existing is not None:
         if not (root / existing["path"]).is_file():
-            return _restore_source(root, db, existing, source_path, content_hash)
+            return _restore_source(
+                root, db, existing, source_path, content_hash, orig_path=orig_path,
+            )
         return _source_result(root, existing, duplicate=True)
 
     # Detect type if not specified
@@ -2211,21 +2688,39 @@ def ingest_source(
     if shareable is None:
         shareable = source_type in ("notebook", "data")
 
-    # Stage 1a: match against a multi-entry --bibtex library by explicit --doi,
-    # stem, or explicit metadata org-ref key before checking restore/text.
+    matched_ref_entry: bibtex_mod.Entry | None = None
+    matched_central_entry: bibtex_mod.Entry | None = None
+
+    # Prefer exact content/path match in central bibfile if configured.
+    if supplied_entry is None and central_bib_library is not None:
+        cand = (
+            central_bib_library.match_sha256(content_hash)
+            or central_bib_library.match_file_path(source_path)
+        )
+        if cand is not None and not _entry_conflicts_with_content(
+            cand, content_hash, central_bib_path
+        ):
+            supplied_entry = cand
+            matched_central_entry = cand
+
+    # Stage 1a: match against --bibtex / external reference bibfile, then central bibfile.
     if supplied_entry is None and bibtex_library is not None:
-        if doi:
-            supplied_entry = bibtex_library.match_doi(doi)
-        if supplied_entry is None:
-            cand = bibtex_library.match_key(source_path.stem)
-            if cand is not None and not _entry_conflicts_with_doi(cand, doi):
-                supplied_entry = cand
-        if supplied_entry is None and (authors or (title and date)):
-            cand_key = _org_ref_cite_key(title or "", authors, date)
-            if cand_key:
-                cand = bibtex_library.match_key(cand_key)
-                if cand is not None and not _entry_conflicts_with_doi(cand, doi):
-                    supplied_entry = cand
+        cand = _match_library_stage1a(
+            bibtex_library, source_path, doi, title, authors, date,
+        )
+        if cand is not None:
+            supplied_entry = cand
+            if ref_bib_path is not None:
+                matched_ref_entry = cand
+
+    if supplied_entry is None and central_bib_library is not None:
+        cand = _match_library_stage1a(
+            central_bib_library, source_path, doi, title, authors, date,
+            content_hash=content_hash, bib_path=central_bib_path,
+        )
+        if cand is not None:
+            supplied_entry = cand
+            matched_central_entry = cand
 
     # A row that already holds the path this file would be stored at, while
     # the file itself is missing, is this source: on a fresh clone the
@@ -2236,7 +2731,7 @@ def ingest_source(
     held = {src["path"]: src for src in db.list_sources()}
     first_dest = destination_dir(root, source_type, shareable) / _storage_name(source_path.name)
     holder = held.get(_project_rel(root, first_dest))
-    if (holder is not None and not first_dest.exists()
+    if (holder is not None and not first_dest.exists() and not first_dest.is_symlink()
             and "content_hash" not in _source_metadata(holder)):
         # Only the name matches, so the file is checked against the row
         # before it inherits that source's key, title and bib entry: a
@@ -2250,7 +2745,9 @@ def ingest_source(
                                         if supplied_entry is not None else None)
             if problem:
                 raise ValueError(problem)
-        return _restore_source(root, db, holder, source_path, content_hash, text)
+        return _restore_source(
+            root, db, holder, source_path, content_hash, text, orig_path=orig_path,
+        )
 
     # Everything that can fail (text extraction, DOI lookup, building the
     # entry) runs before anything is written, from the original file.
@@ -2266,23 +2763,41 @@ def ingest_source(
 
     warnings: list[str] = []
 
-    # Stage 1b: if a DOI was found in the text, check the multi-entry library.
-    if supplied_entry is None and bibtex_library is not None and doi:
-        cand_entry = bibtex_library.match_doi(doi)
-        if cand_entry is not None:
+    # Stage 1b: if a DOI was found in the text, check reference/central libraries.
+    if supplied_entry is None and doi:
+        for lib, is_ref, lib_path, chk_hash in (
+            (bibtex_library, ref_bib_path is not None, None, None),
+            (central_bib_library, False, central_bib_path, content_hash),
+        ):
+            if lib is None:
+                continue
+            cand_entry = lib.match_doi(doi)
+            if cand_entry is None:
+                continue
+            if chk_hash is not None and _entry_conflicts_with_content(cand_entry, chk_hash, lib_path):
+                continue
             if doi_given:
                 supplied_entry = cand_entry
-            else:
-                ok, warn = _doi_entry_matches_source(
-                    source_path, source_type, doi,
-                    cand_entry.as_dict().get("title", ""), title, text,
-                )
-                if ok:
-                    supplied_entry = cand_entry
-                else:
-                    if warn:
-                        warnings.append(warn)
-                    doi = None
+                if is_ref:
+                    matched_ref_entry = cand_entry
+                elif lib is central_bib_library:
+                    matched_central_entry = cand_entry
+                break
+            ok, warn = _doi_entry_matches_source(
+                source_path, source_type, doi,
+                cand_entry.as_dict().get("title", ""), title, text,
+            )
+            if ok:
+                supplied_entry = cand_entry
+                if is_ref:
+                    matched_ref_entry = cand_entry
+                elif lib is central_bib_library:
+                    matched_central_entry = cand_entry
+                break
+            if warn:
+                warnings.append(warn)
+            doi = None
+            break
 
     # The bib entry. Preference order:
     #   1. user-provided --bibtex string (or matched entry from library)
@@ -2320,7 +2835,7 @@ def ingest_source(
     # Stage 2: if a verified DOI entry was fetched from doi.org, check whether
     # its computed org-ref key matches an entry in the library (e.g., an entry
     # without a doi field for a non-key PDF filename).
-    if bibtex_library is not None and supplied_entry is None and bib_entry is not None:
+    if supplied_entry is None and bib_entry is not None:
         fetched_authors = (
             _authors_from_bib(known.get("author", ""))
             or _authors_from_bib(known.get("editor", ""))
@@ -2331,19 +2846,33 @@ def ingest_source(
             fetched_authors,
             known.get("date") or known.get("year") or None,
         )
-        matched = bibtex_library.match_key(fetched_key) if fetched_key else None
-        if (
-            matched is not None
-            and not _entry_conflicts_with_doi(matched, doi or known.get("doi"))
-            and not _entry_conflicts_with_title(matched, known.get("title"))
-        ):
-            supplied_entry = matched
-            bib_entry = replace_cite_key(matched.text, placeholder)
-            known = _parse_bib_fields(bib_entry)
+        if fetched_key:
+            for lib, is_ref, lib_path, chk_hash in (
+                (bibtex_library, ref_bib_path is not None, None, None),
+                (central_bib_library, False, central_bib_path, content_hash),
+            ):
+                if lib is None:
+                    continue
+                matched = lib.match_key(fetched_key)
+                if (
+                    matched is not None
+                    and not _entry_conflicts_with_doi(matched, doi or known.get("doi"))
+                    and not _entry_conflicts_with_title(matched, known.get("title"))
+                    and (chk_hash is None or not _entry_conflicts_with_content(matched, chk_hash, lib_path))
+                ):
+                    supplied_entry = matched
+                    bib_entry = replace_cite_key(matched.text, placeholder)
+                    known = _parse_bib_fields(bib_entry)
+                    if is_ref:
+                        matched_ref_entry = matched
+                    elif lib is central_bib_library:
+                        matched_central_entry = matched
+                    break
 
     if bibtex_library is not None and supplied_entry is None:
+        label = "external bibfile" if ref_bib_path is not None else "--bibtex"
         warnings.append(
-            f"No matching entry found in --bibtex for {source_path.name}; "
+            f"No matching entry found in {label} for {source_path.name}; "
             "falling back to default ingest"
         )
 
@@ -2372,13 +2901,38 @@ def ingest_source(
             )
     else:
         key_date = date
-    base_key = key_base or generate_cite_key(title, key_authors, key_date)
+    if key_base is not None:
+        base_key = key_base
+    elif matched_central_entry is not None:
+        base_key = matched_central_entry.key
+    else:
+        base_key = generate_cite_key(title, key_authors, key_date)
+
+    # Guard against duplicate cite keys in central bibfile (and local crucible when
+    # central_pdf_repo is active) before moving/copying or writing any files.
+    if central_bib_path is not None:
+        _check_central_bib_conflict(
+            central_bib_path,
+            base_key,
+            content_hash=content_hash,
+            source_path=orig_path,
+            doi=doi,
+            title=title,
+        )
+        if central_pdf_repo is not None and base_key in _local_used_keys(db, root):
+            raise ValueError(
+                f"Duplicate cite key '{base_key}': this cite key is already used in "
+                f"{root} for another source. Leaving {orig_path} untouched. "
+                f"Please amend the cite key in {central_bib_path} and retry."
+            )
 
     if bib_entry is None:
         bib_entry = generate_bib_entry(
             placeholder, title, authors, date, url, source_type, doi=doi,
         )
         known = _parse_bib_fields(bib_entry)
+    else:
+        bib_entry = _strip_central_bib_fields(bib_entry)
     # The row is rebuilt from this entry on a fresh clone, so the entry must
     # carry what the row records: the authors and full date the user gave,
     # when a supplied or fetched entry lacks them.
@@ -2399,11 +2953,84 @@ def ingest_source(
         bib_entry = set_bib_field(bib_entry, "date", date)
 
     # Choose where to store it: a name that is free, and whose text sidecar
-    # (<stem>.txt) is free too, so neither overwrites an existing file.
+    # (<stem>.txt or <stem>.md) is free too, so neither overwrites an existing file.
     dest_dir = destination_dir(root, source_type, shareable)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = dest_dir / _storage_name(source_path.name)
     in_place = dest_path.exists() and dest_path.samefile(source_path)
+
+    use_central_pdf = False
+    if (
+        central_pdf_repo is not None
+        and source_type == "pdf"
+        and source_path.suffix.lower() == ".pdf"
+    ):
+        if shareable:
+            warnings.append(
+                "central_pdf_repo symlinking is skipped for --shareable PDFs; "
+                "storing a local copy instead"
+            )
+        elif not in_place and not orig_path.is_relative_to(Path(os.path.abspath(root / CRUCIBLE_DIR))):
+            use_central_pdf = True
+
+    central_pdf_target: Path | None = None
+    central_sidecar_target: Path | None = None
+    need_write_central_pdf = False
+    write_central_sidecar = False
+    move_original = False
+    if use_central_pdf:
+        assert central_pdf_repo is not None
+        central_pdf_repo.mkdir(parents=True, exist_ok=True)
+        if from_url:
+            central_pdf_target = central_pdf_repo / f"{base_key}.pdf"
+            if central_pdf_target.exists() or central_pdf_target.is_symlink():
+                if (
+                    central_pdf_target.is_file()
+                    and file_sha256(central_pdf_target) == content_hash
+                ):
+                    need_write_central_pdf = False
+                else:
+                    raise ValueError(
+                        f"Name collision in central PDF repository: {central_pdf_target} "
+                        "already exists with different content. Please amend the cite key "
+                        f"in {central_bib_path} or resolve the filename collision and retry."
+                    )
+            else:
+                need_write_central_pdf = True
+            move_original = False
+        elif source_path.resolve().is_relative_to(central_pdf_repo.resolve()):
+            central_pdf_target = source_path.resolve()
+            need_write_central_pdf = False
+            move_original = False
+        else:
+            central_pdf_target = central_pdf_repo / _storage_name(orig_path.name)
+            if central_pdf_target.exists() or central_pdf_target.is_symlink():
+                if (
+                    central_pdf_target.is_file()
+                    and file_sha256(central_pdf_target) == content_hash
+                ):
+                    need_write_central_pdf = False
+                    move_original = False
+                    warnings.append(
+                        f"Identical PDF already exists in central repo at {central_pdf_target}; "
+                        f"linking it and leaving {orig_path} in place"
+                    )
+                else:
+                    raise ValueError(
+                        f"Name collision in central PDF repository: {central_pdf_target} "
+                        f"already exists with different content. Leaving {orig_path} untouched. "
+                        f"Rename the file or resolve the collision in {central_pdf_repo} and retry."
+                    )
+            else:
+                need_write_central_pdf = True
+                move_original = not orig_path.is_symlink()
+
+        if text:
+            sidecar_ext = _sidecar_path(central_pdf_target).suffix.lower()
+            central_sidecar_target = _central_sidecar_path(
+                central_pdf_repo, base_key, sidecar_ext
+            )
+            write_central_sidecar = not central_sidecar_target.exists()
 
     # Claim the names by exclusive create: a free name that another ingest
     # takes first raises FileExistsError, and we move on to the next one.
@@ -2431,7 +3058,48 @@ def ingest_source(
 
     try:
         write_sidecar = False
-        if in_place:
+        linked_sidecar = False
+        if use_central_pdf:
+            assert central_pdf_target is not None
+            if need_write_central_pdf:
+                if not _claim(central_pdf_target, created):
+                    raise ValueError(
+                        f"Name collision in central PDF repository: {central_pdf_target} "
+                        f"appeared while ingesting {orig_path}."
+                    )
+                with open(source_path, "rb") as src_f, open(central_pdf_target, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f)
+                shutil.copystat(source_path, central_pdf_target)
+            if text and write_central_sidecar:
+                assert central_sidecar_target is not None
+                central_sidecar_target.parent.mkdir(parents=True, exist_ok=True)
+                if _claim(central_sidecar_target, created):
+                    atomic_write_text(central_sidecar_target, text)
+
+            dest_path = dest_dir / _storage_name(central_pdf_target.name)
+            stem, suffix = dest_path.stem, dest_path.suffix
+            counter = 1
+            while True:
+                if counter > _MAX_NAME_TRIES:
+                    raise ValueError(
+                        f"Cannot find a free name to store {source_path.name} in "
+                        f"{dest_dir}: {stem}{suffix} and {_MAX_NAME_TRIES} numbered "
+                        "variants (and their text sidecars) are all taken"
+                    )
+                if (not _dest_taken(dest_path)
+                        and _project_rel(root, dest_path) not in held
+                        and _claim_symlink(dest_path, central_pdf_target.resolve(), created)):
+                    text_path = _sidecar_path(dest_path)
+                    if not text or text_path == dest_path:
+                        break
+                    assert central_sidecar_target is not None
+                    if _claim_symlink(text_path, central_sidecar_target.resolve(), created):
+                        linked_sidecar = True
+                        break
+                    created.pop().unlink(missing_ok=True)
+                dest_path = dest_dir / f"{stem}_{counter}{suffix}"
+                counter += 1
+        elif in_place:
             text_path = _sidecar_path(dest_path)
             if text and text_path != dest_path:
                 write_sidecar = _claim(text_path, created)
@@ -2465,7 +3133,7 @@ def ingest_source(
         # tell on any clone that the stored file is not the one ingested.
         bib_entry = set_bib_field(bib_entry, "sha256", content_hash)
 
-        if not in_place:
+        if not in_place and not use_central_pdf:
             with open(source_path, "rb") as src, open(dest_path, "wb") as dst:
                 shutil.copyfileobj(src, dst)
             shutil.copystat(source_path, dest_path)
@@ -2494,12 +3162,35 @@ def ingest_source(
 
                 # Register in database (store cite_key and content hash in metadata)
                 metadata = {"cite_key": cite_key, "content_hash": content_hash}
-                if write_sidecar:
+                if write_sidecar or linked_sidecar:
                     # Lets delete tell this sidecar from a user's own <stem>.txt/.md.
                     metadata["text_hash"] = file_sha256(text_path)
                     metadata["text_ext"] = text_path.suffix.lower()
                 if doi:
                     metadata["doi"] = doi
+
+                if central_bib_path is not None:
+                    upsert_central_bib_entry(
+                        central_bib_path,
+                        cite_key,
+                        bib_entry,
+                        abs_file_path=(
+                            central_pdf_target.resolve()
+                            if use_central_pdf and central_pdf_target is not None
+                            else dest_path.resolve()
+                        ),
+                        central_pdf_path=(
+                            central_pdf_target.resolve()
+                            if use_central_pdf and central_pdf_target is not None
+                            else None
+                        ),
+                        crucible_root=root,
+                        content_hash=content_hash,
+                        source_path=orig_path,
+                        doi=doi,
+                        title=title,
+                    )
+
                 source_id = _add_or_adopt_source(
                     db, cite_key,
                     path=rel_path,
@@ -2520,6 +3211,24 @@ def ingest_source(
         if not undone:
             undo()
         raise
+
+    if move_original:
+        try:
+            orig_path.unlink()
+        except OSError as e:
+            warnings.append(
+                f"Stored in central PDF repo at {central_pdf_target}, but could not "
+                f"remove original file {orig_path}: {e}"
+            )
+
+    if matched_ref_entry is not None and ref_bib_path is not None and central_bib_path is not None:
+        remove_bib_entry_by_key(
+            ref_bib_path,
+            matched_ref_entry.key,
+            expected_text=matched_ref_entry.text,
+        )
+        if bibtex_library is not None:
+            bibtex_library.drop_entry(matched_ref_entry)
 
     if text_path != dest_path and not text_path.exists():
         text_path = None
