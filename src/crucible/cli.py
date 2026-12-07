@@ -573,19 +573,24 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
     import sys
     import tempfile
 
-    from crucible.ingest import BibLibrary, slugify, validate_date
+    from crucible.ingest import BibLibrary, read_bibtex_export, slugify, validate_date
 
     try:
         date = validate_date(date)
     except ValueError as e:
         raise click.BadParameter(str(e), param_hint="'--date'")
 
+    try:
+        ref_bib_cfg, _, _ = config_module.validate_central_config()
+    except ValueError as e:
+        raise click.ClickException(str(e))
+
     # --bibtex @file.bib reads bibtex from a file. A literal entry starts
     # with @type{ or @type( ; anything else after the @ is a path.
     bibtex_from_file = False
     bib_library = None
     if bibtex and bibtex.startswith("@") and not _BIB_ENTRY_HEAD_RE.match(bibtex):
-        bib_path = Path(bibtex[1:])
+        bib_path = Path(bibtex[1:]).expanduser()
         if not bib_path.exists():
             raise click.ClickException(f"BibTeX file not found: {bib_path}")
         bibtex = _read_bibtex_export(bib_path)
@@ -613,6 +618,17 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                     "pass exactly one entry per ingested source, or pass a "
                     "multi-entry file with --bibtex @file.bib"
                 )
+
+    external_ref_bib_path = None
+    if not bibtex and bib_library is None and ref_bib_cfg is not None:
+        if ref_bib_cfg.is_file():
+            bib_library = BibLibrary.from_text(read_bibtex_export(ref_bib_cfg))
+            external_ref_bib_path = ref_bib_cfg
+        else:
+            _warn(
+                f"Warning: use_external_bibfile_as_reference not found: {ref_bib_cfg}; "
+                "falling back to default ingest"
+            )
 
     sources = sources or ("-",)
     is_glob = [("*" in a or "?" in a) for a in sources]
@@ -659,6 +675,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
             title=title, source_type=source_type, shareable=shareable,
             url=url, date=date, authors=list(author) if author else None,
             doi=doi, bibtex=bibtex, restore=restore, bibtex_library=bib_library,
+            ref_bib_path=external_ref_bib_path,
         )
         kwargs.update(overrides)
         try:
@@ -706,6 +723,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                 source_type=source_type or fetched_type,
                 shareable=False if shareable is None else shareable,
                 url=source,
+                from_url=True,
             )
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -749,6 +767,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                         title=None, source_type=source_type, shareable=shareable,
                         url=None, date=date, authors=list(author) if author else None,
                         restore=restore, bibtex_library=bib_library,
+                        ref_bib_path=external_ref_bib_path,
                     ))
                     for warning in result.get("warnings", ()):
                         click.echo(f"  Warning: {p}: {warning}", err=True)
@@ -788,18 +807,8 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
 def _read_bibtex_export(path: Path) -> str:
     """A BibTeX file's text: UTF-8, else the encoding its `% Encoding:` line
     names (JabRef writes one), else Windows-1252, which decodes any bytes."""
-    data = path.read_bytes()
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-    m = re.search(rb"^%\s*Encoding:\s*([\w.-]+)", data, re.MULTILINE | re.IGNORECASE)
-    if m:
-        try:
-            return data.decode(m.group(1).decode("ascii"))
-        except (LookupError, UnicodeDecodeError):
-            pass
-    return data.decode("cp1252", errors="replace")
+    from crucible.ingest import read_bibtex_export
+    return read_bibtex_export(path)
 
 
 # A literal BibTeX entry passed to --bibtex: @type{ or @type(
@@ -1035,7 +1044,7 @@ def record(source, title, author, amends, json_output):
             result = ingest_source(
                 root=root, db=db, source_path=tmp, title=title,
                 source_type="notebook", shareable=True, date=day,
-                authors=authors, key_base=key_base,
+                authors=authors, key_base=key_base, from_record=True,
             )
         except ValueError as e:
             raise click.ClickException(str(e))
@@ -3438,11 +3447,14 @@ def _is_own_sidecar(root: Path, db, src: dict, disk_path: Path, sidecar: Path) -
 
     # NOTES.TXT's sidecar name NOTES.txt is the source itself on a
     # case-insensitive filesystem, so the suffix is compared without case.
-    if (sidecar == disk_path or disk_path.suffix.lower() == ".txt"
-            or not sidecar.is_file()):
+    if sidecar == disk_path or disk_path.suffix.lower() == ".txt":
         return False
     sidecar_rel = _safe_relative_to(sidecar, root)
     if sidecar_rel is not None and db.get_source_by_path(sidecar_rel) is not None:
+        return False
+    if sidecar.is_symlink() and not sidecar.exists():
+        return True
+    if not sidecar.is_file():
         return False
     meta = src.get("metadata") or {}
     if isinstance(meta, str):
@@ -3563,10 +3575,12 @@ def delete(path, yes, delete_file):
         from crucible.ingest import _find_sidecar_path
         disk_path = root / src["path"]
         remove_file = own_sidecar = False
-        sidecar = _find_sidecar_path(disk_path, _source_metadata(src))
+        sidecar = _find_sidecar_path(
+            disk_path, _source_metadata(src), include_dangling=True
+        )
         if sidecar == disk_path:
             sidecar = None
-        if delete_file and disk_path.exists():
+        if delete_file and (disk_path.exists() or disk_path.is_symlink()):
             if _cdir_relative(disk_path, cdir(root))[0] is None:
                 # A bib `file` field can name a file elsewhere, such as in a
                 # Zotero library: crucible did not put it there and does not
@@ -3737,7 +3751,7 @@ def merge(source, dry_run, yes):
             for cite_key, path in plan.bib_file_fields.items():
                 click.echo(f"  bib: {cite_key} (existing entry gets file = {path})")
         else:
-            rewrites = _apply_merge(root, plan, target_db)
+            rewrites = _apply_merge(root, plan, target_db, source_root=source_root)
             if rewrites:
                 click.echo(f"  Rewrote links in {rewrites} file(s)")
     finally:
@@ -3997,7 +4011,8 @@ def _wiki_other_files(wiki_dir: Path) -> list[Path]:
     return found
 
 
-def _apply_merge(root: Path, plan: "_MergePlan", target_db: CrucibleDB) -> int:
+def _apply_merge(root: Path, plan: "_MergePlan", target_db: CrucibleDB,
+                 source_root: Path | None = None) -> int:
     """Write a merge plan into the target, all or nothing.
 
     Every file is first copied into a staging directory inside .crucible/
@@ -4035,7 +4050,10 @@ def _apply_merge(root: Path, plan: "_MergePlan", target_db: CrucibleDB) -> int:
         staged_files = []
         for i, (src, dest) in enumerate(copies):
             staged = staging / f"{i}{dest.suffix}"
-            shutil.copy2(src, staged)
+            if source_root is not None and _is_central_repo_link(src, source_root):
+                os.symlink(os.path.realpath(src), staged)
+            else:
+                shutil.copy2(src, staged)
             staged_files.append((staged, dest))
         article_files = staged_files[len(copies) - len(plan.articles):]
         rewrites = _rewrite_article_links(
@@ -4119,7 +4137,11 @@ def _move_into_place(staged: Path, dest: Path) -> None:
     fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".crucible-merge-", suffix=dest.suffix)
     os.close(fd)
     try:
-        shutil.copy2(staged, tmp)
+        if staged.is_symlink():
+            Path(tmp).unlink(missing_ok=True)
+            os.symlink(os.readlink(staged), tmp)
+        else:
+            shutil.copy2(staged, tmp)
         os.replace(tmp, dest)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -4394,7 +4416,7 @@ def _plan_source_merge(
                     "missing or not a regular file."
                 )
 
-            src_text = _find_sidecar_path(src_file, metadata)
+            src_text = _find_sidecar_path(src_file, metadata, include_dangling=True)
             # A .txt source (in any case: NOTES.TXT on a case-insensitive disk),
             # or a file tracked as its own source, is not a sidecar.
             if src_text == src_file:
@@ -4427,11 +4449,16 @@ def _plan_source_merge(
                     _check_merge_copy(src_text, dest_text, source_root, root,
                                       private=private)
                     if dest_text.is_symlink():
-                        raise _MergeConflict(
-                            f"Cannot safely merge text sidecar for '{cite_key}': "
-                            "the destination is a symlink."
-                        )
-                    if dest_text.exists():
+                        if not (
+                            dest_text.is_file()
+                            and _is_central_repo_link(dest_text, root)
+                            and file_sha256(src_text) == file_sha256(dest_text)
+                        ):
+                            raise _MergeConflict(
+                                f"Cannot safely merge text sidecar for '{cite_key}': "
+                                "the destination is a symlink."
+                            )
+                    elif dest_text.exists():
                         if (
                             not dest_text.is_file()
                             or file_sha256(src_text) != file_sha256(dest_text)
@@ -4739,6 +4766,25 @@ def _merge_inside(path: Path, root: Path, names: tuple[str, ...]) -> bool:
     return any(real.is_relative_to(os.path.realpath(base / name)) for name in names)
 
 
+def _is_central_repo_link(path: Path, crucible_root: Path) -> bool:
+    """Whether `path` is a symlink under external/pdfs/ targeting central_pdf_repo."""
+    if not path.is_symlink():
+        return False
+    central_repo = config_module.central_pdf_repo()
+    if central_repo is None:
+        return False
+    pdfs_dir = os.path.normpath(
+        os.path.abspath(crucible_root / CRUCIBLE_DIR / "sources" / "external" / "pdfs")
+    )
+    lexical = Path(os.path.normpath(os.path.abspath(path)))
+    if not lexical.is_relative_to(pdfs_dir):
+        return False
+    try:
+        return Path(os.path.realpath(path)).is_relative_to(os.path.realpath(central_repo))
+    except OSError:
+        return False
+
+
 def _check_merge_copy(
     source: Path, destination: Path, source_root: Path, target_root: Path, *, private: bool
 ) -> None:
@@ -4747,14 +4793,19 @@ def _check_merge_copy(
         raise _MergeConflict(f"Cannot safely merge '{source}': not a regular file.")
     real_source = Path(os.path.realpath(source))
     lexical_source = Path(os.path.normpath(os.path.abspath(source)))
+    central_link = _is_central_repo_link(source, source_root)
     # The incoming crucible may be someone else's clone, and git keeps the
     # symlinks it commits, so no link in it is trusted: the file must really
-    # be inside it. (Its own sources/external/ on another drive is refused.)
+    # be inside it (unless it is a symlink from external/pdfs/ into the local
+    # user's configured central_pdf_repo).
     if not (
         lexical_source.is_relative_to(
             os.path.normpath(os.path.abspath(source_root / CRUCIBLE_DIR)))
-        and real_source.is_relative_to(
-            Path(os.path.realpath(source_root)) / CRUCIBLE_DIR)
+        and (
+            central_link
+            or real_source.is_relative_to(
+                Path(os.path.realpath(source_root)) / CRUCIBLE_DIR)
+        )
     ):
         raise _MergeConflict(
             f"Cannot safely merge '{source}': it resolves outside the source crucible."
@@ -4767,6 +4818,7 @@ def _check_merge_copy(
     source_cdir = source_root / CRUCIBLE_DIR
     is_private = (
         private
+        or central_link
         or Path(os.path.normpath(os.path.abspath(source))).is_relative_to(
             os.path.normpath(os.path.abspath(source_cdir / _MERGE_PRIVATE_DIRS[0])))
         or any(real_source.is_relative_to(os.path.realpath(source_cdir / name))
@@ -6096,9 +6148,11 @@ in order of preference: --bibtex, the entry doi.org returns for --doi (or
 for a DOI found in the text), or a minimal entry from the options. The
 cite key is made unique against existing sources and bib entries
 (smith2024, smith2024a, ...), and the entry's `file` field records the
-stored copy. User defaults for cite key format (`citekey`: "default" or
-"org-ref") and PDF text extraction (`pdf2text_engine`: "default" or
-"markitdown", writing a `<stem>.md` sidecar) can be configured in
+stored copy. User defaults for cite key format (`citekey`: "default" or "org-ref"),
+PDF text extraction (`pdf2text_engine`: "default" or "markitdown",
+writing a `<stem>.md` sidecar), and optional central BibTeX / PDF
+repository paths (`use_external_bibfile_as_reference`,
+`add_to_central_bibfile`, `central_pdf_repo`) can be configured in
 `~/.crucible/crucible_config.yaml`. The sources-table row is described by
 that entry, so a fresh clone rebuilds the same row. Ingest prints the cite
 key: put it in the SOURCE_KEYS of the articles you distill from the source.
