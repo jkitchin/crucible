@@ -7,6 +7,7 @@ behaviour remains strictly backwards compatible.
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -15,9 +16,12 @@ from crucible import registry as registry_module
 
 CONFIG_FILENAME = "crucible_config.yaml"
 
-DEFAULTS: dict[str, str] = {
+DEFAULTS: dict[str, str | None] = {
     "citekey": "default",
     "pdf2text_engine": "default",
+    "use_external_bibfile_as_reference": None,
+    "add_to_central_bibfile": None,
+    "central_pdf_repo": None,
 }
 
 VALID_VALUES: dict[str, frozenset[str]] = {
@@ -25,12 +29,36 @@ VALID_VALUES: dict[str, frozenset[str]] = {
     "pdf2text_engine": frozenset({"default", "markitdown"}),
 }
 
+PATH_KEYS: tuple[str, ...] = (
+    "use_external_bibfile_as_reference",
+    "add_to_central_bibfile",
+    "central_pdf_repo",
+)
+
 DEFAULT_CONFIG_YAML = """\
 # set the citekey format
 citekey: "default"  # or 'org-ref'
 
 # set text extraction engine
 pdf2text_engine: "default"  # or 'markitdown'
+
+# optional: external BibTeX file searched as a reference library during ingest
+# (similar to --bibtex @/path/to/file.bib; supports ~ and full paths).
+# When add_to_central_bibfile is also set, matched entries are removed from
+# this file after being added to the central bibfile (must be a different file).
+# use_external_bibfile_as_reference: "/path/to/reference.bib"
+
+# optional: central BibTeX file that also receives every ingested reference
+# (created if missing; replaces existing entries in place and tracks all
+# crucible paths referencing each entry).
+# add_to_central_bibfile: "/path/to/central.bib"
+
+# optional: central PDF repository directory (requires add_to_central_bibfile).
+# PDFs inside this directory stay in place and are symlinked into local crucibles;
+# PDFs outside it (and URL-fetched PDFs) are moved/saved here first (checking for
+# name collisions). Extracted text/markdown is stored in a subdirectory here
+# (markdown/ or text/) and symlinked into each crucible.
+# central_pdf_repo: "/path/to/pdf_repo"
 """
 
 _KEY_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+)[ \t]*:(?:[ \t]+(.*)|[ \t]*)$")
@@ -149,9 +177,9 @@ def ensure_default_config(warn=None) -> Path | None:
         return None
 
 
-def load_config() -> dict[str, str]:
+def load_config() -> dict[str, str | None]:
     """Load configuration from crucible_config.yaml, falling back to defaults."""
-    cfg = dict(DEFAULTS)
+    cfg: dict[str, str | None] = dict(DEFAULTS)
     path = config_path()
     try:
         if not path.exists():
@@ -196,14 +224,86 @@ def load_config() -> dict[str, str]:
                 file=sys.stderr,
             )
 
+    for key in PATH_KEYS:
+        if key not in data or data[key] is None:
+            continue
+        raw_val = data[key]
+        if isinstance(raw_val, str):
+            val = raw_val.strip()
+            if val:
+                cfg[key] = val
+        else:
+            print(
+                f"Warning: invalid {key} {raw_val!r} in {path} "
+                "(expected a path string); ignoring.",
+                file=sys.stderr,
+            )
+
     return cfg
+
+
+def _resolve_path_option(key: str) -> Path | None:
+    """Resolve an optional path setting from crucible_config.yaml."""
+    val = load_config().get(key)
+    if not val:
+        return None
+    return Path(os.path.abspath(os.path.expanduser(val)))
 
 
 def citekey_format() -> str:
     """Return the configured citekey format ('default' or 'org-ref')."""
-    return load_config()["citekey"]
+    val = load_config()["citekey"]
+    assert val is not None
+    return val
 
 
 def pdf2text_engine() -> str:
     """Return the configured PDF text extraction engine ('default' or 'markitdown')."""
-    return load_config()["pdf2text_engine"]
+    val = load_config()["pdf2text_engine"]
+    assert val is not None
+    return val
+
+
+def external_bibfile() -> Path | None:
+    """Return the configured external reference BibTeX file path, or None."""
+    return _resolve_path_option("use_external_bibfile_as_reference")
+
+
+def central_bibfile() -> Path | None:
+    """Return the configured central BibTeX file path, or None."""
+    return _resolve_path_option("add_to_central_bibfile")
+
+
+def central_pdf_repo() -> Path | None:
+    """Return the configured central PDF repository directory, or None."""
+    return _resolve_path_option("central_pdf_repo")
+
+
+def validate_central_config() -> tuple[Path | None, Path | None, Path | None]:
+    """Validate central BibTeX and PDF repository configuration together.
+
+    Returns ``(external_bibfile, central_bibfile, central_pdf_repo)``.
+    Raises ValueError if the combination is invalid.
+    """
+    ref_bib = external_bibfile()
+    central_bib = central_bibfile()
+    pdf_repo = central_pdf_repo()
+
+    if (
+        ref_bib is not None
+        and central_bib is not None
+        and os.path.realpath(ref_bib) == os.path.realpath(central_bib)
+    ):
+        raise ValueError(
+            "use_external_bibfile_as_reference and add_to_central_bibfile must "
+            f"not point to the same file: {central_bib}"
+        )
+    if pdf_repo is not None and central_bib is None:
+        raise ValueError(
+            "central_pdf_repo requires add_to_central_bibfile to be configured "
+            "in crucible_config.yaml"
+        )
+    if pdf_repo is not None and pdf_repo.exists() and not pdf_repo.is_dir():
+        raise ValueError(f"central_pdf_repo is not a directory: {pdf_repo}")
+
+    return ref_bib, central_bib, pdf_repo
