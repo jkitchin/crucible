@@ -1,4 +1,4 @@
-"""Tests for generate_cite_key default, ORG_REF_KEY_FORMAT, and multi-entry --bibtex lookup."""
+"""Tests for generate_cite_key default, crucible_config.yaml citekey, and multi-entry --bibtex lookup."""
 
 import json
 
@@ -39,21 +39,34 @@ def _cite_key(result):
     )
 
 
+def _set_citekey(registry, value):
+    registry.mkdir(parents=True, exist_ok=True)
+    (registry / "crucible_config.yaml").write_text(
+        f'citekey: "{value}"\n', encoding="utf-8"
+    )
+
+
 class TestDefaultCiteKey:
-    def test_default_when_env_unset(self, monkeypatch):
-        monkeypatch.delenv("ORG_REF_KEY_FORMAT", raising=False)
+    def test_default_when_config_missing(self, registry):
+        (registry / "crucible_config.yaml").unlink(missing_ok=True)
         assert generate_cite_key("Deep Learning Methods", ["Smith, Jane"], "2024") == "smith2024"
 
-    @pytest.mark.parametrize("val", ["", "0", "false", "False", "no", "  "])
-    def test_default_when_env_falsy(self, monkeypatch, val):
-        monkeypatch.setenv("ORG_REF_KEY_FORMAT", val)
+    def test_default_when_config_default(self, registry):
+        _set_citekey(registry, "default")
+        assert generate_cite_key("Deep Learning Methods", ["Smith, Jane"], "2024") == "smith2024"
+
+    def test_env_var_org_ref_key_format_is_ignored(self, registry, monkeypatch):
+        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+        (registry / "crucible_config.yaml").unlink(missing_ok=True)
+        assert generate_cite_key("Deep Learning Methods", ["Smith, Jane"], "2024") == "smith2024"
+        _set_citekey(registry, "default")
         assert generate_cite_key("Deep Learning Methods", ["Smith, Jane"], "2024") == "smith2024"
 
 
 class TestOrgRefCiteKey:
     @pytest.fixture(autouse=True)
-    def _enable_org_ref(self, monkeypatch):
-        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+    def _enable_org_ref(self, registry):
+        _set_citekey(registry, "org-ref")
 
     def test_soetaert_example(self):
         assert (
@@ -174,14 +187,14 @@ class TestMultiEntryBibtexLookup:
         "}\n"
     )
 
-    def test_stem_match_org_ref_on_and_off(self, kb, tmp_path, monkeypatch):
+    def test_stem_match_org_ref_on_and_off(self, kb, registry, tmp_path, monkeypatch):
         lib = tmp_path / "library.bib"
         lib.write_text(self.LIBRARY)
         pdf = tmp_path / "soetaert-1996-model-early.pdf"
         pdf.write_bytes(b"%PDF-1.4\n")
         monkeypatch.setattr(ingest_module, "extract_text", lambda p: "dummy text")
 
-        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+        _set_citekey(registry, "org-ref")
         r = _run("ingest", str(pdf), "--bibtex", f"@{lib}")
         assert _cite_key(r) == "soetaert-1996-model-early"
         bib = (kb / ".crucible/references.bib").read_text()
@@ -190,18 +203,18 @@ class TestMultiEntryBibtexLookup:
         assert entries[0].get("journal") == "Geochimica et Cosmochimica Acta"
         assert "Soetaert, Karline" in entries[0].get("author", "")
 
-        # With ORG_REF_KEY_FORMAT unset, matching still works and uses default key
+        # With citekey set back to default, matching still works and uses default key
         kb2 = tmp_path / "kb2"
         kb2.mkdir()
         monkeypatch.chdir(kb2)
         assert CliRunner().invoke(cli, ["init", "--root", str(kb2)]).exit_code == 0
-        monkeypatch.delenv("ORG_REF_KEY_FORMAT", raising=False)
+        _set_citekey(registry, "default")
         r2 = _run("ingest", str(pdf), "--bibtex", f"@{lib}")
         assert _cite_key(r2) == "soetaert1996"
         entries2 = bibtex_mod.entries((kb2 / ".crucible/references.bib").read_text())
         assert entries2[0].get("journal") == "Geochimica et Cosmochimica Acta"
 
-    def test_computed_org_ref_key_match_when_bib_key_differs(self, kb, tmp_path, monkeypatch):
+    def test_computed_org_ref_key_match_when_bib_key_differs(self, kb, registry, tmp_path, monkeypatch):
         lib = tmp_path / "library.bib"
         lib.write_text(self.LIBRARY)
         # Entry in library.bib has key OtherPaper2020, while computed org-ref key is
@@ -209,7 +222,7 @@ class TestMultiEntryBibtexLookup:
         pdf = tmp_path / "doe-2020-quant-chemis-method.pdf"
         pdf.write_bytes(b"%PDF-1.4\n")
         monkeypatch.setattr(ingest_module, "extract_text", lambda p: "dummy text")
-        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+        _set_citekey(registry, "org-ref")
 
         r = _run("ingest", str(pdf), "--bibtex", f"@{lib}")
         assert _cite_key(r) == "doe-2020-quant-chemis-method"
@@ -217,10 +230,10 @@ class TestMultiEntryBibtexLookup:
         assert entries[0].get("note") == "Curated note"
         assert entries[0].get("journal") == "Journal of Testing"
 
-    def test_match_by_explicit_and_text_doi_and_reject_unrelated_doi(self, kb, tmp_path, monkeypatch):
+    def test_match_by_explicit_and_text_doi_and_reject_unrelated_doi(self, kb, registry, tmp_path, monkeypatch):
         lib = tmp_path / "library.bib"
         lib.write_text(self.LIBRARY)
-        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+        _set_citekey(registry, "org-ref")
 
         # 1. Explicit --doi matches library entry even with non-key filename
         pdf1 = tmp_path / "scan001.pdf"
@@ -258,10 +271,10 @@ class TestMultiEntryBibtexLookup:
         assert "No matching entry found in --bibtex" in r3.output
         assert _cite_key(r3).startswith("notes")
 
-    def test_stage2_doi_org_fetch_matches_library_entry_without_doi(self, kb, tmp_path, monkeypatch):
+    def test_stage2_doi_org_fetch_matches_library_entry_without_doi(self, kb, registry, tmp_path, monkeypatch):
         lib = tmp_path / "library.bib"
         lib.write_text(self.LIBRARY)
-        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+        _set_citekey(registry, "org-ref")
 
         # Simulate doi.org returning a minimal entry for OtherPaper2020 (which has no doi in library.bib)
         monkeypatch.setattr(
@@ -284,10 +297,10 @@ class TestMultiEntryBibtexLookup:
         entries = bibtex_mod.entries((kb / ".crucible/references.bib").read_text())
         assert entries[0].get("note") == "Curated note"
 
-    def test_unmatched_file_warns_and_falls_back_to_default(self, kb, tmp_path, monkeypatch):
+    def test_unmatched_file_warns_and_falls_back_to_default(self, kb, registry, tmp_path, monkeypatch):
         lib = tmp_path / "library.bib"
         lib.write_text(self.LIBRARY)
-        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+        _set_citekey(registry, "org-ref")
 
         pdf = tmp_path / "mystery-paper.pdf"
         pdf.write_bytes(b"%PDF-1.4\n")
@@ -298,7 +311,7 @@ class TestMultiEntryBibtexLookup:
         assert key.startswith("mystery")
         assert "-" not in key
 
-    def test_batch_glob_ingest_with_multi_entry_bibtex(self, kb, tmp_path, monkeypatch):
+    def test_batch_glob_ingest_with_multi_entry_bibtex(self, kb, registry, tmp_path, monkeypatch):
         lib = tmp_path / "library.bib"
         lib.write_text(self.LIBRARY)
         papers = tmp_path / "papers"
@@ -306,7 +319,7 @@ class TestMultiEntryBibtexLookup:
         (papers / "soetaert-1996-model-early.pdf").write_bytes(b"%PDF-1.4 soetaert\n")
         (papers / "unmatched-notes.pdf").write_bytes(b"%PDF-1.4 unmatched\n")
         monkeypatch.setattr(ingest_module, "extract_text", lambda p: "plain text")
-        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+        _set_citekey(registry, "org-ref")
 
         r = _run("ingest", str(papers / "*.pdf"), "--bibtex", f"@{lib}")
         assert "Ingesting 2 files..." in r.output
@@ -315,7 +328,7 @@ class TestMultiEntryBibtexLookup:
         assert "soetaert-1996-model-early" in keys
         assert any(k.startswith("unmatched") and "-" not in k for k in keys)
 
-    def test_oe_ligature_computed_key_library_match(self, kb, tmp_path, monkeypatch):
+    def test_oe_ligature_computed_key_library_match(self, kb, registry, tmp_path, monkeypatch):
         lib = tmp_path / "library.bib"
         lib.write_text(
             "@article{some_other_key,\n"
@@ -330,14 +343,14 @@ class TestMultiEntryBibtexLookup:
         pdf = tmp_path / "lefevre-2021-coeur-mechan.pdf"
         pdf.write_bytes(b"%PDF-1.4 coeur\n")
         monkeypatch.setattr(ingest_module, "extract_text", lambda p: "plain text")
-        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+        _set_citekey(registry, "org-ref")
 
         r = _run("ingest", str(pdf), "--bibtex", f"@{lib}")
         assert _cite_key(r) == "lefevre-2021-coeur-mechan"
         entries = bibtex_mod.entries((kb / ".crucible/references.bib").read_text())
         assert entries[0].get("note") == "OE matched"
 
-    def test_string_macros_expanded_in_library_and_references_bib(self, kb, tmp_path, monkeypatch):
+    def test_string_macros_expanded_in_library_and_references_bib(self, kb, registry, tmp_path, monkeypatch):
         lib = tmp_path / "library.bib"
         lib.write_text(
             '@string{first_author = "Smith, Alice"}\n'
@@ -354,7 +367,7 @@ class TestMultiEntryBibtexLookup:
         pdf = tmp_path / "smith-2022-catal-macro-study.pdf"
         pdf.write_bytes(b"%PDF-1.4 macro\n")
         monkeypatch.setattr(ingest_module, "extract_text", lambda p: "plain text")
-        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+        _set_citekey(registry, "org-ref")
 
         r = _run("ingest", str(pdf), "--bibtex", f"@{lib}")
         assert _cite_key(r) == "smith-2022-catal-macro-study"
@@ -364,9 +377,9 @@ class TestMultiEntryBibtexLookup:
         assert entries[0].get("author") == "Smith, Alice"
         assert "journal = jacs" not in bib_text
 
-    def test_org_ref_key_collision_rejects_conflicting_doi_or_title(self, kb, tmp_path, monkeypatch):
+    def test_org_ref_key_collision_rejects_conflicting_doi_or_title(self, kb, registry, tmp_path, monkeypatch):
         # Both titles compute smith-2024-deep-learn
-        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+        _set_citekey(registry, "org-ref")
         monkeypatch.setattr(
             ingest_module,
             "fetch_bibtex_from_doi",
@@ -441,11 +454,11 @@ class TestMultiEntryBibtexLookup:
         assert e3.get("doi") == "10.1234/chem"
 
     def test_key_matched_entry_discards_unverified_text_doi_but_keeps_own_and_explicit_doi(
-        self, kb, tmp_path, monkeypatch
+        self, kb, registry, tmp_path, monkeypatch
     ):
         lib = tmp_path / "library.bib"
         lib.write_text(self.LIBRARY)
-        monkeypatch.setenv("ORG_REF_KEY_FORMAT", "1")
+        _set_citekey(registry, "org-ref")
 
         # 1. Key-matched DOI-less entry whose PDF text cites another paper's DOI
         pdf_cited = tmp_path / "OtherPaper2020.pdf"
