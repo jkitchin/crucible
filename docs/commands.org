@@ -102,6 +102,7 @@ several.
 | =--bibtex TEXT= | Full BibTeX entry, or =@file.bib=: one entry, or a library to look sources up in |
 | =--key KEY= | Cite key to use instead of a generated one |
 | =--keep-key= | Use the =--bibtex= entry's own cite key |
+| =--link= | Store a symlink to the file instead of a copy (external sources) |
 | =--restore= | The file is the missing stored copy of the source with its name |
 | =-f=, =--filename TEXT= | Filename for stdin input |
 | =--distill= | Then distill the new sources (see =crucible distill=) |
@@ -121,6 +122,7 @@ crucible ingest paper.pdf --bibtex @paper.bib
 crucible ingest paper.pdf --bibtex @paper.bib --keep-key
 crucible ingest paper.pdf --key smith-2024-deep-learning
 crucible ingest "papers/*.pdf" --bibtex @library.bib --keep-key
+crucible ingest ~/papers/*.pdf --link
 #+END_SRC
 
 Auto-detection: =.pdf= maps to pdf (external), =.org= to notebook (shareable),
@@ -162,6 +164,24 @@ yourself, pass =--key= with the entry's key. The library is never changed.
 
 =@string= macros that an entry uses (=journal = jacs=) are written out in the
 copy, since =references.bib= does not define them.
+
+*Using files where they are.* With =--link=, the stored source is a symlink
+to the original instead of a copy, for a PDF folder that several crucibles
+share. Crucible never moves, changes or deletes the original:
+=crucible delete --file= removes only the link. The extracted text is kept in
+the crucible, so the source can still be searched and distilled if the
+original goes missing.
+
+- Only external sources, which are not committed, can be linked. A data file
+  or notebook needs =--no-shareable=; a URL or stdin has no file to link to.
+- If the original is moved, =crucible lint= reports the broken link
+  (=missing_source_file=). Ingest the file from its new place, with or without
+  =--link=, and the link is repaired.
+- A linked source is sealed like any other, so annotating the original makes
+  =crucible lint= report =modified_source=. Ingest the changed file without
+  =--link= to keep it as a new source.
+- =crucible merge= copies the link, if the file still matches its sealed hash.
+- Links are absolute paths, so they work only on the computer they were made on.
 
 *Generated keys.* A project can use keys in the style org-ref recommends,
 =soetaert-1996-model-early=, instead of =soetaert1996=. Put this in
@@ -649,7 +669,7 @@ Each issue has a type and a severity (error, warning or info):
 | =orphan= | info | No other article links to this one |
 | =undigested= | warning | A source has no articles distilled from it |
 | =modified_source= | error | A sealed source's file no longer matches the =sha256= in its =references.bib= entry |
-| =missing_source_file= | warning | A notebook or data source's file is gone (external sources are gitignored, so they are not checked) |
+| =missing_source_file= | warning | A notebook or data source's file, or the file an =ingest --link= source links to, is gone (external sources are gitignored, so they are not checked) |
 | =missing_concept_article= | info | A concept has no dedicated concept article: no concept article whose file name or title names it (=concepts/activation-energy.org= or "Activation Energy" covers the tag =activation_energy=) |
 | =duplicate_cite_key= | warning | Two or more sources share a cite key |
 | =duplicate_bib_key= | warning | =references.bib= has more than one entry with a key |

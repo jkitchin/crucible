@@ -127,7 +127,8 @@ BibTeX entry or key scheme, add `--keep-key` to keep the `--bibtex` entry's
 key, or pass `--key KEY`; a key already in use is an error. When they have a whole
 bibliography, `crucible ingest "papers/*.pdf" --bibtex @library.bib --keep-key`
 looks up each PDF's entry (by DOI, or file name = key); check the warnings for
-files that matched nothing. The entry's `file` field records
+files that matched nothing. Add `--link` when the user wants PDFs left where
+they are rather than copied. The entry's `file` field records
 the stored copy, so a fresh clone can rebuild the database from the bib.
 Re-ingesting a gitignored external file there restores it into its source
 when its DOI or title matches; if ingest refuses because only the name
