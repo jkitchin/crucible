@@ -532,12 +532,17 @@ def init(root):
                    "with its name: restore it without checking its DOI or title")
 @click.option("--bibtex", default=None,
               help="Full BibTeX entry (overrides DOI lookup and auto-generation). "
-                   "Pass a path with --bibtex @file.bib to read from a file.")
+                   "Pass a path with --bibtex @file.bib to read from a file. A file "
+                   "with many entries is a library: each source's entry is looked up "
+                   "in it by DOI, or by a PDF's name being the entry's key")
 @click.option("--key", default=None,
               help="Cite key to give the source (default: generated, e.g. smith2024). "
                    "An error if it is already in use")
 @click.option("--keep-key", is_flag=True,
               help="Use the --bibtex entry's own key instead of generating one")
+@click.option("--link", is_flag=True,
+              help="Store a symlink to the file instead of a copy. The file itself is "
+                   "never moved, changed or deleted. For external sources only")
 @click.option("--filename", "-f", default=None,
               help="Filename for stdin input (default: derived from title or timestamp)")
 @click.option("--distill", "then_distill", is_flag=True,
@@ -545,7 +550,7 @@ def init(root):
 @click.option("--agent", envvar="CRUCIBLE_AGENT", default="claude",
               show_envvar=True, help="The agent --distill runs (default: claude)")
 def ingest(sources, title, source_type, shareable, url, date, author, doi, restore,
-           bibtex, key, keep_key, filename, then_distill, agent):
+           bibtex, key, keep_key, link, filename, then_distill, agent):
     """Ingest sources into Crucible.
 
     SOURCES are file paths, a URL, glob patterns, or - (the default) for
@@ -570,12 +575,15 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
 
       crucible ingest paper.pdf --bibtex @paper.bib --keep-key
 
+      crucible ingest "papers/*.pdf" --bibtex @library.bib --keep-key
+
       crucible ingest paper.pdf --distill
     """
     import glob as globmod
     import sys
     import tempfile
 
+    from crucible.config import cite_key_format
     from crucible.ingest import slugify, validate_date
 
     try:
@@ -585,6 +593,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
 
     # --bibtex @file.bib reads bibtex from a file. A literal entry starts
     # with @type{ or @type( ; anything else after the @ is a path.
+    bib_path = None
     if bibtex and bibtex.startswith("@") and not _BIB_ENTRY_HEAD_RE.match(bibtex):
         bib_path = Path(bibtex[1:])
         if not bib_path.exists():
@@ -599,10 +608,12 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                 "The --bibtex value is not a complete BibTeX entry "
                 "(it holds no @type{key, ...} entry, or its braces are not balanced)"
             )
-        if len(bibtex_mod.entries(bibtex)) > 1:
+        entry_count = len(bibtex_mod.entries(bibtex))
+        if entry_count > 1 and bib_path is None:
             raise click.ClickException(
                 "The --bibtex value holds more than one BibTeX entry; "
-                "pass exactly one entry per ingested source"
+                "pass exactly one entry per ingested source, or --bibtex @file.bib "
+                "to look sources up in a file of entries"
             )
 
     if keep_key:
@@ -610,7 +621,6 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
             raise click.UsageError("--key and --keep-key cannot be used together")
         if not bibtex:
             raise click.UsageError("--keep-key needs --bibtex: it keeps that entry's key")
-        key = bibtex_mod.first_entry(bibtex).key
 
     sources = sources or ("-",)
     is_glob = [("*" in a or "?" in a) for a in sources]
@@ -619,13 +629,32 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
             raise click.UsageError(
                 f"{a} must be the only source: ingest it on its own, "
                 "then the files")
+    if link and shareable:
+        raise click.UsageError("--link cannot be used with --shareable: a committed "
+                               "link would be broken for everyone else")
+    if link and (sources[0] == "-" or sources[0].startswith(("http://", "https://"))):
+        raise click.UsageError("--link needs a file to link to, not stdin or a URL")
     batch = len(sources) > 1 or is_glob[0]
+    # Without --link, a source whose linked file was moved is still relinked.
+    link = link or None
+    # A file of entries is a library to look each source up in. A file with
+    # one entry is that entry, when there is one source for it to describe.
+    library = None
+    if bibtex and bib_path is not None and (batch or entry_count > 1):
+        from crucible.library import BibLibrary
+        library = BibLibrary(bibtex, bib_path.name)
+        bibtex = None
+        if library.malformed:
+            click.echo(f"Warning: {library.malformed} entries in {bib_path} cannot be "
+                       "read (unbalanced braces or no key) and are ignored", err=True)
+    elif keep_key:
+        key = bibtex_mod.first_entry(bibtex).key
     if batch:
         # These describe one source; applied to every file they would give
         # them all the same title, entry or DOI.
         per_file = [opt for opt, value in (
             ("--title", title), ("--url", url), ("--doi", doi), ("--bibtex", bibtex),
-            ("--key", key is not None and not keep_key),
+            ("--key", key is not None),
         ) if value]
         if per_file:
             raise click.UsageError(
@@ -643,6 +672,10 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
             raise click.BadParameter(str(e), param_hint="'--agent'")
 
     root = get_root()
+    try:
+        cite_key_format(root)   # refuse a bad config.toml once, not per file
+    except ValueError as e:
+        raise click.ClickException(str(e))
     db = get_db(root)
     # Cite keys of the sources this run added, for --distill.
     new_keys: list[str] = []
@@ -658,6 +691,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
             title=title, source_type=source_type, shareable=shareable,
             url=url, date=date, authors=list(author) if author else None,
             doi=doi, bibtex=bibtex, restore=restore, key=key,
+            library=library, keep_library_key=keep_key, link=link,
         )
         kwargs.update(overrides)
         try:
@@ -694,7 +728,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
         try:
             tmp = tmp_dir / Path(filename).name
             tmp.write_text(content, encoding="utf-8")
-            result = run_ingest(tmp, source_type=source_type)
+            result = run_ingest(tmp, source_type=source_type, link=False)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
         _print_ingest_result(result)
@@ -709,6 +743,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                 source_type=source_type or fetched_type,
                 shareable=False if shareable is None else shareable,
                 url=source,
+                link=False,
             )
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -751,7 +786,8 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                         root=root, db=db, source_path=p,
                         title=None, source_type=source_type, shareable=shareable,
                         url=None, date=date, authors=list(author) if author else None,
-                        restore=restore,
+                        restore=restore, library=library, keep_library_key=keep_key,
+                        link=link,
                     ))
                     for warning in result.get("warnings", ()):
                         click.echo(f"  Warning: {p}: {warning}", err=True)
@@ -759,6 +795,8 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                         click.echo(f"  DUP  {result['title']} (identical to existing source, skipped)")
                     else:
                         click.echo(f"  [{result['source_id']}] {result['title']} ({result['source_type']})")
+                        if result.get("matched"):
+                            click.echo(f"      {result['cite_key']}: matched {result['matched']}")
                 except Exception as e:
                     click.echo(f"  SKIP {p}: {e}", err=True)
             if not then_distill:
@@ -891,10 +929,14 @@ def _print_ingest_result(result: dict):
     for warning in result.get("warnings", ()):
         click.echo(f"Warning: {warning}", err=True)
     click.echo(f"Ingested: {result['title']}")
+    if result.get("matched"):
+        click.echo(f"  Matched: {result['matched']}")
     click.echo(f"  Source ID: {result['source_id']}")
     click.echo(f"  Cite key: {result['cite_key']}")
     click.echo(f"  Type: {result['source_type']} ({'shareable' if result['shareable'] else 'external'})")
     click.echo(f"  Stored: {result['relative_path']}")
+    if result.get("linked_to"):
+        click.echo(f"  Links to: {result['linked_to']}")
     if result['text_length'] > 0:
         click.echo(f"  Extracted: {result['text_length']} chars")
     else:
@@ -3551,7 +3593,7 @@ def delete(path, yes, delete_file):
         disk_path = root / src["path"]
         remove_file = own_sidecar = False
         sidecar = disk_path.with_suffix(".txt")
-        if delete_file and disk_path.exists():
+        if delete_file and os.path.lexists(disk_path):   # a broken link too
             if _cdir_relative(disk_path, cdir(root))[0] is None:
                 # A bib `file` field can name a file elsewhere, such as in a
                 # Zotero library: crucible did not put it there and does not
@@ -3577,8 +3619,12 @@ def delete(path, yes, delete_file):
         for key in drop_bib_file_fields(root, src["path"]):
             click.echo(f"  Removed the file field from bib entry '{key}' (the entry is kept).")
         if remove_file:
+            linked_to = os.readlink(disk_path) if disk_path.is_symlink() else None
             disk_path.unlink()
-            click.echo(f"  Deleted file: {disk_path}")
+            if linked_to:
+                click.echo(f"  Deleted link: {disk_path} (the original, {linked_to}, is kept)")
+            else:
+                click.echo(f"  Deleted file: {disk_path}")
             if own_sidecar:
                 sidecar.unlink()
                 click.echo(f"  Deleted text sidecar: {sidecar}")
@@ -4016,10 +4062,14 @@ def _apply_merge(root: Path, plan: "_MergePlan", target_db: CrucibleDB) -> int:
     bib_written = False
     try:
         # 1. Stage every file.
+        links = {copy.dest_file: copy.link_to for copy in plan.sources if copy.link_to}
         staged_files = []
         for i, (src, dest) in enumerate(copies):
             staged = staging / f"{i}{dest.suffix}"
-            shutil.copy2(src, staged)
+            if dest in links:
+                os.symlink(links[dest], staged)
+            else:
+                shutil.copy2(src, staged)
             staged_files.append((staged, dest))
         article_files = staged_files[len(copies) - len(plan.articles):]
         rewrites = _rewrite_article_links(
@@ -4100,6 +4150,9 @@ def _move_into_place(staged: Path, dest: Path) -> None:
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
+    if staged.is_symlink():
+        os.symlink(os.readlink(staged), dest)
+        return
     fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".crucible-merge-", suffix=dest.suffix)
     os.close(fd)
     try:
@@ -4199,6 +4252,7 @@ class _SourceCopy:
     new_rel: str          # destination path relative to the target root
     metadata: dict
     src_text: Path | None  # extracted-text sidecar copied alongside, if any
+    link_to: Path | None = None  # the original, for an `ingest --link` source
 
 
 @dataclass
@@ -4434,8 +4488,10 @@ def _plan_source_merge(
                 ):
                     dest_file = dest_file.parent / f"{stem}_{counter}{suffix}"
                     counter += 1
+                sealed = _parse_bib_fields(source_entries.get(cite_key, "")).get("sha256")
+                link_to = _linked_original(src_file, source_root, sealed)
                 _check_merge_copy(src_file, dest_file, source_root, root,
-                                  private=private)
+                                  private=private, link_ok=link_to is not None)
                 if src_text is not None:
                     _check_merge_copy(src_text, dest_file.with_suffix(".txt"),
                                       source_root, root, private=private)
@@ -4443,7 +4499,7 @@ def _plan_source_merge(
                 reserved.add(os.path.realpath(dest_file))
                 new_rel = str(dest_file.relative_to(root))
                 plan.sources.append(_SourceCopy(
-                    src, src_file, dest_file, new_rel, metadata, src_text,
+                    src, src_file, dest_file, new_rel, metadata, src_text, link_to,
                 ))
                 if cite_key:
                     copied_keys[cite_key] = new_rel
@@ -4714,10 +4770,35 @@ def _merge_inside(path: Path, root: Path, names: tuple[str, ...]) -> bool:
     return any(real.is_relative_to(os.path.realpath(base / name)) for name in names)
 
 
+def _linked_original(source: Path, source_root: Path, sealed: str | None) -> Path | None:
+    """The file outside source_root that an `ingest --link` source links to, or None.
+
+    The incoming crucible may be a stranger's, with a committed link to one of
+    the user's own files (~/.ssh/id_rsa). So the link must be an external
+    source, and the file must have the sha256 its bib entry was sealed with,
+    which only someone who already has the file can know.
+    """
+    from crucible.ingest import file_sha256
+
+    if not source.is_symlink() or not sealed or not source.is_file():
+        return None
+    base = Path(os.path.realpath(source_root)) / CRUCIBLE_DIR
+    parent = Path(os.path.realpath(source.parent))
+    original = Path(os.path.realpath(source))
+    if original.is_relative_to(base) or not parent.is_relative_to(
+            base / _MERGE_PRIVATE_DIRS[0]):
+        return None
+    return original if file_sha256(original) == sealed.strip().lower() else None
+
+
 def _check_merge_copy(
-    source: Path, destination: Path, source_root: Path, target_root: Path, *, private: bool
+    source: Path, destination: Path, source_root: Path, target_root: Path, *,
+    private: bool, link_ok: bool = False,
 ) -> None:
-    """Refuse copies that leave either crucible or publish private files."""
+    """Refuse copies that leave either crucible or publish private files.
+
+    link_ok says that _linked_original vouches for a source that is a link.
+    """
     if not source.is_file():
         raise _MergeConflict(f"Cannot safely merge '{source}': not a regular file.")
     real_source = Path(os.path.realpath(source))
@@ -4728,11 +4809,13 @@ def _check_merge_copy(
     if not (
         lexical_source.is_relative_to(
             os.path.normpath(os.path.abspath(source_root / CRUCIBLE_DIR)))
-        and real_source.is_relative_to(
-            Path(os.path.realpath(source_root)) / CRUCIBLE_DIR)
+        and (link_ok or real_source.is_relative_to(
+            Path(os.path.realpath(source_root)) / CRUCIBLE_DIR))
     ):
         raise _MergeConflict(
-            f"Cannot safely merge '{source}': it resolves outside the source crucible."
+            f"Cannot safely merge '{source}': it resolves outside the source crucible"
+            + (", and is not a linked external source whose file still matches the "
+               "sha256 in its bib entry." if source.is_symlink() else ".")
         )
     if not _merge_inside(destination, target_root, _MERGE_TARGET_DIRS):
         raise _MergeConflict(
@@ -5381,6 +5464,16 @@ def lint(strict, json_output):
     # gitignored, so a fresh clone legitimately lacks their files.
     for s in db.list_sources():
         if s["path"].startswith(f"{CRUCIBLE_DIR}/sources/external/"):
+            stored = root / s["path"]
+            if stored.is_symlink() and not stored.exists():
+                issues.append({
+                    "type": "missing_source_file",
+                    "severity": "warning",
+                    "message": (f"Linked source file not found: {s['path']} -> "
+                                f"{os.readlink(stored)} ({s['title']}). If it was moved, "
+                                "run `crucible ingest` on it where it is now"),
+                    "path": s["path"],
+                })
             continue
         if not (root / s["path"]).exists():
             issues.append({
@@ -5456,13 +5549,17 @@ def lint(strict, json_output):
         if not stored.is_file():
             continue  # a gitignored external copy, or missing_source_file
         if file_sha256(stored) != sealed.strip().lower():
+            advice = ("restore it, e.g. from git, and put the change in a new source "
+                      "that amends it")
+            if stored.is_symlink():
+                advice = (f"the file it links to, {os.readlink(stored)}, was edited; put "
+                          "back the original, or ingest the edited file as a new source")
             issues.append({
                 "type": "modified_source",
                 "severity": "error",
                 "message": (
                     f"Sealed source '{e.key}' has changed since it was sealed: "
-                    f"{file_value.strip()} (restore it, e.g. from git, and put "
-                    "the change in a new source that amends it)"
+                    f"{file_value.strip()} ({advice})"
                 ),
                 "path": file_value.strip(),
                 "key": e.key,
@@ -6048,9 +6145,11 @@ Options:
   --date TEXT               ISO date (default: today)
   -a, --author TEXT         Author(s), repeatable
   --doi TEXT                DOI; the full BibTeX entry is fetched from doi.org
-  --bibtex TEXT             A BibTeX entry to use for the source
+  --bibtex TEXT             A BibTeX entry to use for the source, or @file.bib;
+                            sources are looked up in a file of many entries
   --key KEY                 Cite key to use instead of a generated one
   --keep-key                Use the --bibtex entry's own cite key
+  --link                    Store a symlink to the file instead of a copy
   -f, --filename TEXT       Filename for stdin input
 
 Examples:
@@ -6062,6 +6161,7 @@ Examples:
   curl -s URL | pandoc -t org | crucible ingest - -t "Title" --type web
   crucible ingest paper.pdf --doi 10.1038/s41586-020-2649-2
   crucible ingest paper.pdf --bibtex "@article{x, title={...}, year={2024}}"
+  crucible ingest "papers/*.pdf" --bibtex @library.bib --keep-key
 
 Auto-detection:
   .pdf -> pdf (external)     .org -> notebook (shareable)
@@ -6074,10 +6174,23 @@ for a DOI found in the text), or a minimal entry from the options. The
 cite key is made unique against existing sources and bib entries
 (smith2024, smith2024a, ...), unless you choose it with --key or keep the
 --bibtex entry's with --keep-key; a chosen key that is already in use is
-an error. The entry's `file` field records the
-stored copy. The sources-table row is described by that entry, so a fresh
-clone rebuilds the same row. Ingest prints the cite key: put it in the
-SOURCE_KEYS of the articles you distill from the source.
+an error. For keys like soetaert-1996-model-early, as org-ref makes them,
+put `cite_key_format = "org-ref"` in .crucible/config.toml.
+
+With --bibtex @library.bib, each source's entry is found by DOI, or by a
+PDF being named for the entry's key, and its title is checked against the
+text. A source with no match is ingested as usual, with a warning. The
+library is never changed.
+
+With --link, a PDF or other external source stays where it is and only a
+symlink to it is stored. The file is never moved, changed or deleted, also
+not by `crucible delete --file`. If you move it, ingest it again from its
+new place to repair the link.
+
+The entry's `file` field records the stored copy. The sources-table row
+is described by that entry, so a fresh clone rebuilds the same row. Ingest
+prints the cite key: put it in the SOURCE_KEYS of the articles you distill
+from the source.
 
 Sources are sealed: the entry's `sha256` field is the hash of the stored
 file, and `crucible lint` reports a source whose file has changed

@@ -102,13 +102,16 @@ def _starts_entry(text: str, i: int) -> bool:
     return not text[line_start:i].strip() and _HEAD_RE.match(text, i) is not None
 
 
-def _parse_value(text: str, i: int) -> tuple[str, int, int, int] | None:
+def _parse_parts(
+    text: str, i: int,
+) -> tuple[list[tuple[str, bool]], int, int, int] | None:
     """Parse a field value at text[i]: braced, quoted, bare, joined with #.
 
-    Returns (value, end, value_start, value_end), where the value span covers
-    the first part's content inside its delimiters.
+    Returns (parts, end, value_start, value_end). Each part is its content
+    and whether it is the name of a macro. The value span covers the first
+    part's content inside its delimiters.
     """
-    parts: list[str] = []
+    parts: list[tuple[str, bool]] = []
     span: tuple[int, int] | None = None
     n = len(text)
     while True:
@@ -129,7 +132,7 @@ def _parse_value(text: str, i: int) -> tuple[str, int, int, int] | None:
                 j += 1
             if j >= n:
                 return None
-            parts.append(text[i + 1:j])
+            parts.append((text[i + 1:j], False))
             span = span or (i + 1, j)
             i = j + 1
         elif c == '"':
@@ -142,14 +145,14 @@ def _parse_value(text: str, i: int) -> tuple[str, int, int, int] | None:
                 j += 1
             if j >= n:
                 return None
-            parts.append(text[i + 1:j])
+            parts.append((text[i + 1:j], False))
             span = span or (i + 1, j)
             i = j + 1
         else:
             m = _BARE_RE.match(text, i)
             if not m:
                 return None
-            parts.append(m.group(0))
+            parts.append((m.group(0), not m.group(0).isdigit()))
             span = span or m.span()
             i = m.end()
         j = i
@@ -158,7 +161,16 @@ def _parse_value(text: str, i: int) -> tuple[str, int, int, int] | None:
         if j < n and text[j] == "#":
             i = j + 1
             continue
-        return "".join(parts), i, span[0], span[1]
+        return parts, i, span[0], span[1]
+
+
+def _parse_value(text: str, i: int) -> tuple[str, int, int, int] | None:
+    """The value at text[i] as (value, end, value_start, value_end)."""
+    parsed = _parse_parts(text, i)
+    if parsed is None:
+        return None
+    parts, end, start, stop = parsed
+    return "".join(content for content, _ in parts), end, start, stop
 
 
 def _parse_fields(text: str, start: int, end: int) -> list[Field]:
@@ -253,6 +265,62 @@ def macro_blocks(text: str) -> list[tuple[str, str | None, str]]:
             blocks.append(("preamble", None, text[at:close]))
         i = close
     return blocks
+
+
+def string_macros(text: str) -> dict[str, str]:
+    """What each @string macro in BibTeX text stands for, by lower-cased name.
+
+    A macro may use the ones before it. One that uses a name the text does
+    not define (a month, say) is left out.
+    """
+    macros: dict[str, str] = {}
+    for kind, name, block in macro_blocks(text):
+        if kind != "string" or name is None:
+            continue
+        eq = _STRING_NAME_RE.match(block, _HEAD_RE.match(block).end()).end()
+        parsed = _parse_parts(block[:-1], eq)
+        if parsed is None:
+            continue
+        values = [macros.get(c.lower()) if is_name else c for c, is_name in parsed[0]]
+        if None not in values:
+            macros[name] = "".join(values)
+    return macros
+
+
+def expand_macros(entry_text: str, macros: dict[str, str]) -> str:
+    """The first entry in entry_text with the macros its fields use written out.
+
+    An entry copied to another file loses the @string blocks it relies on.
+    Names not in `macros`, such as the months BibTeX styles define, are kept.
+    """
+    e = first_entry(entry_text)
+    if e is None or not macros:
+        return entry_text
+    for f in reversed(e.fields):
+        start = _NAME_RE.match(entry_text, e.start + f.start).end()
+        parts, end, _, _ = _parse_parts(entry_text, start)
+        if not any(is_name and c.lower() in macros for c, is_name in parts):
+            continue
+        pieces: list[str] = []
+        literal = ""
+        for content, is_name in parts:
+            if is_name and content.lower() not in macros:
+                pieces += [f"{{{literal}}}"] * bool(literal) + [content]
+                literal = ""
+            else:
+                literal += macros[content.lower()] if is_name else content
+        if literal or not pieces:
+            pieces.append(f"{{{literal}}}")
+        entry_text = entry_text[:start] + " # ".join(pieces) + entry_text[end:]
+    return entry_text
+
+
+def expanded_entries(text: str) -> list[Entry]:
+    """Every entry in BibTeX text, able to stand on its own: macros written out."""
+    macros = string_macros(text)
+    if not macros:
+        return entries(text)
+    return [first_entry(expand_macros(e.text, macros)) for e in entries(text)]
 
 
 def entries(text: str) -> list[Entry]:

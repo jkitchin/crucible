@@ -116,6 +116,7 @@ your-project/
   .crucible/
     crucible.db            Wiki graph database (SQLite, regenerable)
     references.bib         Bibliography of ingested sources
+    config.toml            Project settings (optional; see crucible ingest)
     sources/
       external/            Copyrighted material (gitignored)
         pdfs/              Academic papers, reports

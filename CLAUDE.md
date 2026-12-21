@@ -27,6 +27,8 @@ A crucible project keeps everything in `.crucible/` at its root:
 - `.crucible/references.bib` - Bibliography of ingested sources. Each entry's
   `file` field names the stored source file, which is how a rebuilt
   database ties cite keys back to sources.
+- `.crucible/config.toml` - Optional project settings, committed
+  (`cite_key_format = "org-ref"` changes how ingest generates cite keys).
 
 `~/.crucible/registry.json` is the global registry of crucibles, so the home
 directory cannot itself be a project.

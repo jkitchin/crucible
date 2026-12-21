@@ -17,6 +17,7 @@ import unicodedata
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.error import URLError
 from glob import escape as glob_escape
 from urllib.parse import quote
@@ -24,12 +25,17 @@ from urllib.request import Request, urlopen
 
 from filelock import FileLock
 
+from crucible import autokey
 from crucible import bibtex as bibtex_mod
+from crucible.config import cite_key_format
 from crucible.database import CrucibleDB
 from crucible.orgparse import (
     comma_parts, is_citable_key, parse_org_file, source_keys as split_source_keys,
 )
 from crucible.wikiwalk import wiki_article_files
+
+if TYPE_CHECKING:
+    from crucible.library import BibLibrary
 
 
 def detect_source_type(path: Path) -> str:
@@ -420,6 +426,23 @@ def generate_cite_key(title: str, authors: list[str] | None, date: str | None) -
     stop = {"the", "a", "an", "of", "on", "in", "for", "and", "to", "with"}
     word = next((w for w in words if w not in stop), words[0] if words else "unknown")
     return f"{word}{year}"
+
+
+def generate_org_ref_key(title: str, authors: list[str] | None, date: str | None) -> str:
+    """Generate a cite key in org-ref's style, e.g. soetaert-1996-model-early.
+
+    Falls back to generate_cite_key when neither an author nor a title word
+    can be used.
+    """
+    year = (date or "")[:4]
+    if not re.fullmatch(r"\d{4}", year):
+        year = "nd"
+    name = autokey.surname(authors[0]).lower() if authors and authors[0] else ""
+    parts = [re.sub(r"[^a-z0-9-]", "", ascii_fold(p.lower())).strip("-")
+             for p in (name, *autokey.title_words(title or ""))]
+    if not any(parts):
+        return generate_cite_key(title, authors, date)
+    return "-".join(p for p in (parts[0], year, *parts[1:]) if p)
 
 
 def _bib_value(value: str) -> str:
@@ -1323,6 +1346,11 @@ def _rewrite_bib(root: Path, fn) -> None:
             write_bib_text(bib_path, new_text)
 
 
+def _lexical(path: Path) -> Path:
+    """An absolute path with `..` removed and no symlink followed."""
+    return Path(os.path.abspath(path))
+
+
 def drop_bib_file_fields(root: Path, rel_path: str) -> list[str]:
     """Remove the `file` field of every entry that names rel_path.
 
@@ -1332,11 +1360,15 @@ def drop_bib_file_fields(root: Path, rel_path: str) -> list[str]:
     changed: list[str] = []
     # Both sides are resolved: with a symlinked sources directory the
     # entry's path and the row's would otherwise never match.
-    target = (root / rel_path).resolve()
+    stored = root / rel_path
+    # A linked source is only its link: an entry that names the original
+    # itself (from a Zotero library, say) is not about this source.
+    resolve = _lexical if stored.is_symlink() else Path.resolve
+    target = resolve(stored)
 
     def repl(entry: bibtex_mod.Entry) -> str:
         value = entry.get("file")
-        if value and _resolve_bib_file(root, value).resolve() == target:
+        if value and resolve(_resolve_bib_file(root, value)) == target:
             changed.append(entry.key)
             return bibtex_mod.remove_field(entry.text, "file")
         return entry.text
@@ -1527,6 +1559,30 @@ def _claim(path: Path, created: list[Path]) -> bool:
     return True
 
 
+def _claim_link(path: Path, target: Path, created: list[Path]) -> bool:
+    """Like _claim, but path becomes a symlink to target."""
+    try:
+        os.symlink(target, path)
+    except FileExistsError:
+        return False
+    created.append(path)
+    return True
+
+
+def _check_linkable(root: Path, source_path: Path, dest_dir: Path) -> None:
+    """Raise ValueError if a source stored in dest_dir may not link to source_path."""
+    if not _lexical(dest_dir).is_relative_to(
+            _lexical(root / CRUCIBLE_DIR / "sources" / "external")):
+        raise ValueError(
+            f"{source_path.name} would be a shareable source, which is committed, "
+            "and a link to it would be broken for everyone else. Ingest it without "
+            "--link, or add --no-shareable")
+    if any(source_path.is_relative_to(d.resolve())
+           for d in (root / CRUCIBLE_DIR, dest_dir)):
+        raise ValueError(f"{source_path} is already inside this crucible; "
+                         "ingest it without --link")
+
+
 def _source_result(root: Path, src: dict, **extra) -> dict:
     """What ingest_source returns for an existing source row."""
     return {
@@ -1655,7 +1711,8 @@ def _add_or_adopt_source(db: CrucibleDB, cite_key: str, **fields) -> int:
 
 
 def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
-                    content_hash: str, text: str | None = None) -> dict:
+                    content_hash: str, text: str | None = None,
+                    link: bool | None = False) -> dict:
     """Put source_path back as the missing stored file of the existing row src.
 
     This is the same source: on a fresh clone the gitignored external copy
@@ -1663,6 +1720,9 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
     was deleted. The row keeps its id, cite key and article links and the
     bib entry is left alone; the file (and its text sidecar, unless one is
     there) is copied back and the content hash recorded.
+
+    link is as for ingest_source: a link whose original was moved is
+    pointed at the new place, unless link is False.
     """
     # The row keeps its cite key and leaves the bibliography alone, so the
     # key must have an entry there: a row whose entry is gone (left by an
@@ -1680,15 +1740,23 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
                 "then ingest the file again."
             )
     dest = root / src["path"]
+    broken = os.readlink(dest) if dest.is_symlink() and not dest.exists() else None
+    if link is None:
+        link = broken is not None
+    if link:
+        _check_linkable(root, source_path, dest.parent)
     dest.parent.mkdir(parents=True, exist_ok=True)
     created: list[Path] = []
     try:
-        if not _claim(dest, created):
+        if broken is not None:
+            dest.unlink()
+        if not (_claim_link(dest, source_path, created) if link else _claim(dest, created)):
             # Restored meanwhile (another ingest): nothing to do.
             return _source_result(root, src, duplicate=True)
-        with open(source_path, "rb") as fin, open(dest, "wb") as fout:
-            shutil.copyfileobj(fin, fout)
-        shutil.copystat(source_path, dest)
+        if not link:
+            with open(source_path, "rb") as fin, open(dest, "wb") as fout:
+                shutil.copyfileobj(fin, fout)
+            shutil.copystat(source_path, dest)
 
         metadata = _source_metadata(src)
         if text is None:
@@ -1709,6 +1777,8 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
                 path.unlink()
             except OSError:
                 pass
+        if broken is not None:
+            _claim_link(dest, Path(broken), [])
         raise
 
     if text_path == dest:
@@ -1724,9 +1794,20 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
         text_length=len(text),
         duplicate=False,
         restored=True,
+        linked_to=str(source_path) if link else None,
         warnings=[(f"restored the missing stored file of existing source {key} "
                    f"({src['path']}); its bib entry is unchanged")],
     )
+
+
+def _check_citable(key: str) -> None:
+    """Raise ValueError if org-ref citations of `key` could not be read back."""
+    if not is_citable_key(key):
+        raise ValueError(
+            f"{key!r} cannot be used as a cite key: use letters, digits and "
+            "_ - + / : . (not ending in : or .), so that org-ref citations "
+            "of it can be read. Choose another with --key"
+        )
 
 
 def ingest_source(
@@ -1744,6 +1825,9 @@ def ingest_source(
     restore: bool = False,
     key_base: str | None = None,
     key: str | None = None,
+    library: "BibLibrary | None" = None,
+    keep_library_key: bool = False,
+    link: bool | None = False,
 ) -> dict:
     """Ingest a source file into Crucible.
 
@@ -1753,6 +1837,16 @@ def ingest_source(
     key, when given, is the cite key itself: a ValueError is raised, and
     nothing is written, when it cannot be cited or is already in use. A
     file that is already a source keeps the key it has.
+
+    library is a bibliography to look for the source's entry in, when no
+    bibtex is given. An entry that matches is used as bibtex would be, and
+    with keep_library_key its key is used as key would be. The result's
+    "matched" says which entry was used and why; finding none is a warning.
+
+    With link=True the source is stored as a symlink to source_path, which
+    is never changed, instead of a copy. link=None copies, but repairs the
+    broken link of a source whose original was moved to source_path; leave
+    it False when source_path is a temporary file.
 
     A file stored under the name of an existing source whose file is
     missing is restored into that source when its DOI, title or text
@@ -1771,7 +1865,7 @@ def ingest_source(
     # not something to ignore silently.
     supplied_entry = None
     if bibtex:
-        supplied_entry = bibtex_mod.first_entry(bibtex)
+        supplied_entry = next(iter(bibtex_mod.expanded_entries(bibtex)), None)
         if supplied_entry is None:
             raise ValueError("The --bibtex value is not a complete BibTeX entry "
                              "(it holds no @type{key, ...} entry, or its braces "
@@ -1780,12 +1874,9 @@ def ingest_source(
             raise ValueError("The --bibtex value holds more than one BibTeX entry; "
                              "pass exactly one entry per ingested source")
     date = validate_date(date)
-    if key is not None and not is_citable_key(key):
-        raise ValueError(
-            f"{key!r} cannot be used as a cite key: use letters, digits and "
-            "_ - + / : . (not ending in : or .), so that org-ref citations "
-            "of it can be read. Choose another with --key"
-        )
+    if key is not None:
+        _check_citable(key)
+    key_format = cite_key_format(root)
 
     # If this exact file (same content hash) was already ingested, skip it:
     # don't copy, append bib, or add a duplicate DB row. Return the existing
@@ -1795,7 +1886,8 @@ def ingest_source(
                                       size=source_path.stat().st_size)
     if existing is not None:
         if not (root / existing["path"]).is_file():
-            return _restore_source(root, db, existing, source_path, content_hash)
+            return _restore_source(root, db, existing, source_path, content_hash,
+                                   link=link)
         return _source_result(root, existing, duplicate=True)
 
     # Detect type if not specified
@@ -1805,6 +1897,18 @@ def ingest_source(
     # Determine shareability
     if shareable is None:
         shareable = source_type in ("notebook", "data")
+
+    if link:
+        _check_linkable(root, source_path, destination_dir(root, source_type, shareable))
+        for src in db.list_sources():
+            stored = root / src["path"]
+            if stored.is_symlink() and stored.resolve() == source_path:
+                # Not a duplicate, so its content is not what was ingested.
+                raise ValueError(
+                    f"{source_path} is already linked as source "
+                    f"{_source_metadata(src).get('cite_key') or src['path']} and has "
+                    "changed since it was ingested. Ingest it without --link to "
+                    "store the changed file as a new source")
 
     # A row that already holds the path this file would be stored at, while
     # the file itself is missing, is this source: on a fresh clone the
@@ -1829,27 +1933,47 @@ def ingest_source(
                                         if supplied_entry is not None else None)
             if problem:
                 raise ValueError(problem)
-        return _restore_source(root, db, holder, source_path, content_hash, text)
+        return _restore_source(root, db, holder, source_path, content_hash, text,
+                               link=link)
 
     # Everything that can fail (text extraction, DOI lookup, building the
     # entry) runs before anything is written, from the original file.
     text = extract_text(source_path)
 
+    warnings: list[str] = []
+    matched = None
+    if library is not None and supplied_entry is None:
+        match = library.match(source_path, source_type, text, doi=doi, key=key)
+        if match.entry is None:
+            warnings.append(f"{match.why}; ingested without an entry from {library.name}")
+        else:
+            supplied_entry = match.entry
+            matched = f"{match.entry.key} in {library.name}, by {match.why}"
+            if keep_library_key:
+                key = match.entry.key
+                _check_citable(key)
+
     # If no DOI was supplied, try to recover one from the document text so we
     # can fetch a complete, correctly-typed entry instead of a bare @misc.
     doi_given = bool(doi)
-    if not doi and may_carry_own_doi(source_type, source_path):
+    if matched and not doi:
+        # A DOI in the text may be one the paper cites: use the entry's.
+        doi = supplied_entry.get("doi")
+    elif not doi and may_carry_own_doi(source_type, source_path):
         doi = extract_doi_from_text(text)
 
     # The bib entry. Preference order:
-    #   1. user-provided --bibtex string
+    #   1. user-provided --bibtex entry, or the one matched in the library
     #   2. fetched from doi.org content negotiation (real entry type + fields)
     #   3. minimal entry from known metadata
     # Its key is a placeholder until the real one is chosen under the lock.
     placeholder = "crucible-pending-key"
     bib_entry = None
-    warnings: list[str] = []
     if supplied_entry is not None:
+        parent = supplied_entry.get("crossref")
+        if parent and parent not in _keys_in_use(db, root):
+            warnings.append(f"the entry takes fields from {parent} by crossref, "
+                            "and that entry was not copied")
         # Only the entry itself: any comment or preamble before it is dropped.
         bib_entry = replace_cite_key(supplied_entry.text, placeholder)
     elif doi:
@@ -1892,6 +2016,8 @@ def ingest_source(
     if title is None:
         title = known.get("title") or extract_title(source_path, text)
     key_authors = authors or _authors_from_bib(known.get("author", "")) or None
+    if key_authors is None and key_format == "org-ref":
+        key_authors = _authors_from_bib(known.get("editor", "")) or None
     date_given = date is not None
     entry_year = (known.get("date") or known.get("year") or "")[:4]
     if date is None:
@@ -1907,7 +2033,8 @@ def ingest_source(
             )
     else:
         key_date = date
-    base_key = key or key_base or generate_cite_key(title, key_authors, key_date)
+    generate = generate_org_ref_key if key_format == "org-ref" else generate_cite_key
+    base_key = key or key_base or generate(title, key_authors, key_date)
     if key and key in _keys_cited_in_wiki(root):
         # A generated key avoids these (see _unique_cite_key); a chosen one
         # may be meant to supply the source an article already cites.
@@ -1943,7 +2070,10 @@ def ingest_source(
     dest_dir = destination_dir(root, source_type, shareable)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = dest_dir / _storage_name(source_path.name)
-    in_place = dest_path.exists() and dest_path.samefile(source_path)
+    # A source's link to this file is not it: that source was ingested before
+    # the file changed. A link no source has yet is used where it is.
+    in_place = (dest_path.exists() and dest_path.samefile(source_path)
+                and not (dest_path.is_symlink() and _project_rel(root, dest_path) in held))
 
     # Claim the names by exclusive create: a free name that another ingest
     # takes first raises FileExistsError, and we move on to the next one.
@@ -1988,7 +2118,8 @@ def ingest_source(
                 # A path a row holds is taken even when its file is missing.
                 if (not _dest_taken(dest_path)
                         and _project_rel(root, dest_path) not in held
-                        and _claim(dest_path, created)):
+                        and (_claim_link(dest_path, source_path, created) if link
+                             else _claim(dest_path, created))):
                     text_path = _sidecar_path(dest_path)
                     if not text or text_path == dest_path:
                         break
@@ -2005,7 +2136,7 @@ def ingest_source(
         # tell on any clone that the stored file is not the one ingested.
         bib_entry = set_bib_field(bib_entry, "sha256", content_hash)
 
-        if not in_place:
+        if not in_place and not link:
             with open(source_path, "rb") as src, open(dest_path, "wb") as dst:
                 shutil.copyfileobj(src, dst)
             shutil.copystat(source_path, dest_path)
@@ -2077,4 +2208,6 @@ def ingest_source(
         "date": date,
         "duplicate": False,
         "warnings": warnings,
+        "matched": matched,
+        "linked_to": str(source_path) if link else None,
     }
