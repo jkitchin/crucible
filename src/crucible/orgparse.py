@@ -82,6 +82,12 @@ CITATION_RE = re.compile(
 )
 _V3_KEY_RE = re.compile(rf"&({_CITE_KEY})")
 
+
+def is_citable_key(key: str) -> bool:
+    """Whether an org-ref citation of `key` is read back as exactly that key."""
+    return re.fullmatch(_CITE_KEY, key) is not None
+
+
 # Blocks whose contents are literal text, not prose: citations and links
 # written inside them are examples, not references. Org block names are
 # case-insensitive and blocks may be indented.

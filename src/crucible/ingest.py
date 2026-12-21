@@ -26,7 +26,9 @@ from filelock import FileLock
 
 from crucible import bibtex as bibtex_mod
 from crucible.database import CrucibleDB
-from crucible.orgparse import comma_parts, parse_org_file, source_keys as split_source_keys
+from crucible.orgparse import (
+    comma_parts, is_citable_key, parse_org_file, source_keys as split_source_keys,
+)
 from crucible.wikiwalk import wiki_article_files
 
 
@@ -1263,15 +1265,22 @@ def append_bib_entry(root: Path, entry: str, cite_key: str) -> bool:
 
 
 def append_bib_entry_unique_key(root: Path, db: CrucibleDB, base_key: str,
-                                entry: str) -> str:
+                                entry: str, exact: bool = False) -> str:
     """Append `entry` under a cite key no source or bib entry uses yet.
 
     The key is chosen from `base_key` (see _unique_cite_key) while holding
     the bib lock, so two concurrent ingests never settle on the same key.
-    Returns the key used.
+    With exact=True the key is `base_key` itself, and a ValueError is raised
+    when a source or bib entry has it. Returns the key used.
     """
     with _bib_lock(root):
-        cite_key = _unique_cite_key(base_key, db, root)
+        if exact:
+            if base_key in _keys_in_use(db, root):
+                raise ValueError(f"The cite key {base_key} is already used by another "
+                                 "source or bib entry; choose a different one with --key")
+            cite_key = base_key
+        else:
+            cite_key = _unique_cite_key(base_key, db, root)
         _append_bib_unlocked(root, replace_cite_key(entry, cite_key), cite_key)
     return cite_key
 
@@ -1401,6 +1410,17 @@ def _find_duplicate_source(db: CrucibleDB, root: Path, content_hash: str,
     return missing
 
 
+def _keys_in_use(db: CrucibleDB, root: Path | None) -> set[str]:
+    """Cite keys that a source row or an entry in references.bib has."""
+    used = {
+        k for src in db.list_sources()
+        if (k := _source_metadata(src).get("cite_key"))
+    }
+    if root is not None:
+        used.update(e["cite_key"] for e in parse_bib_file(root / CRUCIBLE_DIR / "references.bib"))
+    return used
+
+
 def _unique_cite_key(base: str, db: CrucibleDB, root: Path | None = None) -> str:
     """Return ``base``, or a suffixed variant, that no source or bib entry uses.
 
@@ -1413,12 +1433,8 @@ def _unique_cite_key(base: str, db: CrucibleDB, root: Path | None = None) -> str
     paper whose entry was removed still cites its key, and a new source
     under that key would silently become what the summary describes.
     """
-    used = {
-        k for src in db.list_sources()
-        if (k := _source_metadata(src).get("cite_key"))
-    }
+    used = _keys_in_use(db, root)
     if root is not None:
-        used.update(e["cite_key"] for e in parse_bib_file(root / CRUCIBLE_DIR / "references.bib"))
         used.update(_keys_cited_in_wiki(root))
     if base not in used:
         return base
@@ -1727,11 +1743,16 @@ def ingest_source(
     bibtex: str | None = None,
     restore: bool = False,
     key_base: str | None = None,
+    key: str | None = None,
 ) -> dict:
     """Ingest a source file into Crucible.
 
     key_base, when given, replaces the author-year base of the cite key
     (it is still made unique with a, b, ... suffixes).
+
+    key, when given, is the cite key itself: a ValueError is raised, and
+    nothing is written, when it cannot be cited or is already in use. A
+    file that is already a source keeps the key it has.
 
     A file stored under the name of an existing source whose file is
     missing is restored into that source when its DOI, title or text
@@ -1759,6 +1780,12 @@ def ingest_source(
             raise ValueError("The --bibtex value holds more than one BibTeX entry; "
                              "pass exactly one entry per ingested source")
     date = validate_date(date)
+    if key is not None and not is_citable_key(key):
+        raise ValueError(
+            f"{key!r} cannot be used as a cite key: use letters, digits and "
+            "_ - + / : . (not ending in : or .), so that org-ref citations "
+            "of it can be read. Choose another with --key"
+        )
 
     # If this exact file (same content hash) was already ingested, skip it:
     # don't copy, append bib, or add a duplicate DB row. Return the existing
@@ -1880,7 +1907,12 @@ def ingest_source(
             )
     else:
         key_date = date
-    base_key = key_base or generate_cite_key(title, key_authors, key_date)
+    base_key = key or key_base or generate_cite_key(title, key_authors, key_date)
+    if key and key in _keys_cited_in_wiki(root):
+        # A generated key avoids these (see _unique_cite_key); a chosen one
+        # may be meant to supply the source an article already cites.
+        warnings.append(f"articles in the wiki already cite {key}; those "
+                        "citations now refer to this source")
 
     if bib_entry is None:
         bib_entry = generate_bib_entry(
@@ -1987,7 +2019,8 @@ def ingest_source(
         # the sync's row with no entry and no file.
         with _bib_lock(root):
             try:
-                cite_key = append_bib_entry_unique_key(root, db, base_key, bib_entry)
+                cite_key = append_bib_entry_unique_key(
+                    root, db, base_key, bib_entry, exact=key is not None)
                 bib_entry = replace_cite_key(bib_entry, cite_key)
 
                 # Describe the source exactly as a rebuild from the entry would.

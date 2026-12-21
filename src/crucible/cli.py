@@ -533,6 +533,11 @@ def init(root):
 @click.option("--bibtex", default=None,
               help="Full BibTeX entry (overrides DOI lookup and auto-generation). "
                    "Pass a path with --bibtex @file.bib to read from a file.")
+@click.option("--key", default=None,
+              help="Cite key to give the source (default: generated, e.g. smith2024). "
+                   "An error if it is already in use")
+@click.option("--keep-key", is_flag=True,
+              help="Use the --bibtex entry's own key instead of generating one")
 @click.option("--filename", "-f", default=None,
               help="Filename for stdin input (default: derived from title or timestamp)")
 @click.option("--distill", "then_distill", is_flag=True,
@@ -540,7 +545,7 @@ def init(root):
 @click.option("--agent", envvar="CRUCIBLE_AGENT", default="claude",
               show_envvar=True, help="The agent --distill runs (default: claude)")
 def ingest(sources, title, source_type, shareable, url, date, author, doi, restore,
-           bibtex, filename, then_distill, agent):
+           bibtex, key, keep_key, filename, then_distill, agent):
     """Ingest sources into Crucible.
 
     SOURCES are file paths, a URL, glob patterns, or - (the default) for
@@ -562,6 +567,8 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
       crucible ingest "notebooks/**/*.org" --type notebook
 
       cat notes.org | crucible ingest - --type notebook -t "Lab Notes 2026-04-03"
+
+      crucible ingest paper.pdf --bibtex @paper.bib --keep-key
 
       crucible ingest paper.pdf --distill
     """
@@ -598,6 +605,13 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                 "pass exactly one entry per ingested source"
             )
 
+    if keep_key:
+        if key is not None:
+            raise click.UsageError("--key and --keep-key cannot be used together")
+        if not bibtex:
+            raise click.UsageError("--keep-key needs --bibtex: it keeps that entry's key")
+        key = bibtex_mod.first_entry(bibtex).key
+
     sources = sources or ("-",)
     is_glob = [("*" in a or "?" in a) for a in sources]
     for a in sources:
@@ -611,6 +625,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
         # them all the same title, entry or DOI.
         per_file = [opt for opt, value in (
             ("--title", title), ("--url", url), ("--doi", doi), ("--bibtex", bibtex),
+            ("--key", key is not None and not keep_key),
         ) if value]
         if per_file:
             raise click.UsageError(
@@ -642,11 +657,15 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
             root=root, db=db, source_path=path,
             title=title, source_type=source_type, shareable=shareable,
             url=url, date=date, authors=list(author) if author else None,
-            doi=doi, bibtex=bibtex, restore=restore,
+            doi=doi, bibtex=bibtex, restore=restore, key=key,
         )
         kwargs.update(overrides)
         try:
-            return noted(ingest_source(**kwargs))
+            result = noted(ingest_source(**kwargs))
+            if key is not None and result["cite_key"] != key:
+                click.echo(f"Warning: this file is already source {result['cite_key']}, "
+                           f"which keeps that key; {key} was not used", err=True)
+            return result
         except ValueError as e:
             raise click.ClickException(str(e))
         except OSError as e:
@@ -6030,6 +6049,8 @@ Options:
   -a, --author TEXT         Author(s), repeatable
   --doi TEXT                DOI; the full BibTeX entry is fetched from doi.org
   --bibtex TEXT             A BibTeX entry to use for the source
+  --key KEY                 Cite key to use instead of a generated one
+  --keep-key                Use the --bibtex entry's own cite key
   -f, --filename TEXT       Filename for stdin input
 
 Examples:
@@ -6051,7 +6072,9 @@ and an entry is added to .crucible/references.bib. Its BibTeX entry is,
 in order of preference: --bibtex, the entry doi.org returns for --doi (or
 for a DOI found in the text), or a minimal entry from the options. The
 cite key is made unique against existing sources and bib entries
-(smith2024, smith2024a, ...), and the entry's `file` field records the
+(smith2024, smith2024a, ...), unless you choose it with --key or keep the
+--bibtex entry's with --keep-key; a chosen key that is already in use is
+an error. The entry's `file` field records the
 stored copy. The sources-table row is described by that entry, so a fresh
 clone rebuilds the same row. Ingest prints the cite key: put it in the
 SOURCE_KEYS of the articles you distill from the source.

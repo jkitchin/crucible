@@ -86,8 +86,8 @@ stdin. Several files, such as the list a shell expands =*.pdf= into, and
 quoted globs that crucible expands itself (=**= matches subdirectories)
 are ingested one by one: a duplicate, a missing file or a file that
 fails is reported and skipped, and the rest are still ingested. A URL or
-=-= must be the only source, and =--title=, =--url=, =--doi= and
-=--bibtex=, which describe a single source, are refused with several.
+=-= must be the only source, and =--title=, =--url=, =--doi=, =--bibtex=
+and =--key=, which describe a single source, are refused with several.
 
 | Option | Description |
 |----------------------------+------------------------------------------------|
@@ -99,6 +99,8 @@ fails is reported and skipped, and the rest are still ingested. A URL or
 | =-a=, =--author TEXT= | Author(s), repeatable |
 | =--doi TEXT= | DOI for the source |
 | =--bibtex TEXT= | Full BibTeX entry, or =@file.bib= to read one from a file |
+| =--key KEY= | Cite key to use instead of a generated one |
+| =--keep-key= | Use the =--bibtex= entry's own cite key |
 | =--restore= | The file is the missing stored copy of the source with its name |
 | =-f=, =--filename TEXT= | Filename for stdin input |
 | =--distill= | Then distill the new sources (see =crucible distill=) |
@@ -115,6 +117,8 @@ crucible ingest lab-notes.org --type notebook
 echo "content" | crucible ingest - -t "Title" --type web
 crucible ingest paper.pdf --doi 10.1021/acscatal.5b00001
 crucible ingest paper.pdf --bibtex @paper.bib
+crucible ingest paper.pdf --bibtex @paper.bib --keep-key
+crucible ingest paper.pdf --key smith-2024-deep-learning
 #+END_SRC
 
 Auto-detection: =.pdf= maps to pdf (external), =.org= to notebook (shareable),
@@ -129,7 +133,17 @@ metadata. The cite key is generated from the title, authors and date, and
 replaces the key of a supplied or fetched entry. It is made unique against
 both the existing sources and every key already in =references.bib=
 (=smith2024=, then =smith2024a=, =smith2024b=, ...), so a new source never
-takes over an unrelated entry. Authors and a full date given on the
+takes over an unrelated entry.
+
+To use the keys of a bibliography you already have, pass =--keep-key=,
+which keeps the key of the =--bibtex= entry, or choose the key with
+=--key=. Such a key is used exactly as given: if another source or bib
+entry has it, ingest stops with an error and writes nothing. It may hold
+letters, digits and =_ - + / : .= but not end in a colon or period, so that
+org-ref citations of it can be read. A file that is already ingested, or
+restored, keeps the key it has.
+
+Authors and a full date given on the
 command line are added to the entry when it lacks them.
 
 The stored file's path is written to the entry's =file= field, and the
