@@ -86,8 +86,9 @@ stdin. Several files, such as the list a shell expands =*.pdf= into, and
 quoted globs that crucible expands itself (=**= matches subdirectories)
 are ingested one by one: a duplicate, a missing file or a file that
 fails is reported and skipped, and the rest are still ingested. A URL or
-=-= must be the only source, and =--title=, =--url=, =--doi=, =--bibtex=
-and =--key=, which describe a single source, are refused with several.
+=-= must be the only source, and =--title=, =--url=, =--doi=, =--key= and
+a literal =--bibtex= entry, which describe a single source, are refused with
+several.
 
 | Option | Description |
 |----------------------------+------------------------------------------------|
@@ -98,7 +99,7 @@ and =--key=, which describe a single source, are refused with several.
 | =--date TEXT= | ISO date (default: today) |
 | =-a=, =--author TEXT= | Author(s), repeatable |
 | =--doi TEXT= | DOI for the source |
-| =--bibtex TEXT= | Full BibTeX entry, or =@file.bib= to read one from a file |
+| =--bibtex TEXT= | Full BibTeX entry, or =@file.bib=: one entry, or a library to look sources up in |
 | =--key KEY= | Cite key to use instead of a generated one |
 | =--keep-key= | Use the =--bibtex= entry's own cite key |
 | =--restore= | The file is the missing stored copy of the source with its name |
@@ -119,6 +120,7 @@ crucible ingest paper.pdf --doi 10.1021/acscatal.5b00001
 crucible ingest paper.pdf --bibtex @paper.bib
 crucible ingest paper.pdf --bibtex @paper.bib --keep-key
 crucible ingest paper.pdf --key smith-2024-deep-learning
+crucible ingest "papers/*.pdf" --bibtex @library.bib --keep-key
 #+END_SRC
 
 Auto-detection: =.pdf= maps to pdf (external), =.org= to notebook (shareable),
@@ -142,6 +144,38 @@ entry has it, ingest stops with an error and writes nothing. It may hold
 letters, digits and =_ - + / : .= but not end in a colon or period, so that
 org-ref citations of it can be read. A file that is already ingested, or
 restored, keeps the key it has.
+
+*Using a bibliography you already have.* When the file given as
+=--bibtex @library.bib= holds many entries, or there are several sources,
+each source's entry is looked up in it:
+
+1. by DOI: the one given with =--doi=, or the one near the start of a PDF's
+   text or in a web page's citation metadata;
+2. by file name: a PDF named =smith2024.pdf= matches the entry =smith2024=.
+
+A match made from a PDF alone counts only if the entry's title is printed near
+the start of its text, so a file is not recorded as a paper it merely cites
+or shares a name with. A scan with no text is matched by its name. Ingest
+prints what each source matched and why; a source that matches nothing, or
+several entries, is ingested as usual with a warning. To choose the entry
+yourself, pass =--key= with the entry's key. The library is never changed.
+
+=@string= macros that an entry uses (=journal = jacs=) are written out in the
+copy, since =references.bib= does not define them.
+
+*Generated keys.* A project can use keys in the style org-ref recommends,
+=soetaert-1996-model-early=, instead of =soetaert1996=. Put this in
+=.crucible/config.toml= and commit it, so that everyone who shares the
+project gets the same keys:
+
+#+BEGIN_SRC toml
+cite_key_format = "org-ref"   # or "default"
+#+END_SRC
+
+These are the keys Emacs generates with the =bibtex-autokey= settings in
+org-ref's README, except that they are always ASCII. The setting applies to
+sources ingested from then on; existing keys do not change, and =crucible
+record= has its own keys.
 
 Authors and a full date given on the
 command line are added to the entry when it lacks them.

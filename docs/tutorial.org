@@ -43,7 +43,7 @@ found in the text is used only when the fetched title matches the file:
 for a PDF, the title must appear near the start of the text, so a thesis
 or report that cites a paper there is not filed as that paper. Slide
 decks and Word documents are never matched to a DOI in their text. You can
-also supply your own entry with =--bibtex @paper.bib= (add =--keep-key= to keep its cite key). The entry's =file=
+also supply your own entry with =--bibtex @paper.bib= (add =--keep-key= to keep its cite key), or have a folder of PDFs looked up in a bibliography you already have with =--bibtex @library.bib=. The entry's =file=
 field records where the PDF is stored, which is how a fresh clone ties the
 entry back to the file.
 

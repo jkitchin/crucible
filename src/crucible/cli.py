@@ -532,7 +532,9 @@ def init(root):
                    "with its name: restore it without checking its DOI or title")
 @click.option("--bibtex", default=None,
               help="Full BibTeX entry (overrides DOI lookup and auto-generation). "
-                   "Pass a path with --bibtex @file.bib to read from a file.")
+                   "Pass a path with --bibtex @file.bib to read from a file. A file "
+                   "with many entries is a library: each source's entry is looked up "
+                   "in it by DOI, or by a PDF's name being the entry's key")
 @click.option("--key", default=None,
               help="Cite key to give the source (default: generated, e.g. smith2024). "
                    "An error if it is already in use")
@@ -570,12 +572,15 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
 
       crucible ingest paper.pdf --bibtex @paper.bib --keep-key
 
+      crucible ingest "papers/*.pdf" --bibtex @library.bib --keep-key
+
       crucible ingest paper.pdf --distill
     """
     import glob as globmod
     import sys
     import tempfile
 
+    from crucible.config import cite_key_format
     from crucible.ingest import slugify, validate_date
 
     try:
@@ -585,6 +590,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
 
     # --bibtex @file.bib reads bibtex from a file. A literal entry starts
     # with @type{ or @type( ; anything else after the @ is a path.
+    bib_path = None
     if bibtex and bibtex.startswith("@") and not _BIB_ENTRY_HEAD_RE.match(bibtex):
         bib_path = Path(bibtex[1:])
         if not bib_path.exists():
@@ -599,10 +605,12 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                 "The --bibtex value is not a complete BibTeX entry "
                 "(it holds no @type{key, ...} entry, or its braces are not balanced)"
             )
-        if len(bibtex_mod.entries(bibtex)) > 1:
+        entry_count = len(bibtex_mod.entries(bibtex))
+        if entry_count > 1 and bib_path is None:
             raise click.ClickException(
                 "The --bibtex value holds more than one BibTeX entry; "
-                "pass exactly one entry per ingested source"
+                "pass exactly one entry per ingested source, or --bibtex @file.bib "
+                "to look sources up in a file of entries"
             )
 
     if keep_key:
@@ -610,7 +618,6 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
             raise click.UsageError("--key and --keep-key cannot be used together")
         if not bibtex:
             raise click.UsageError("--keep-key needs --bibtex: it keeps that entry's key")
-        key = bibtex_mod.first_entry(bibtex).key
 
     sources = sources or ("-",)
     is_glob = [("*" in a or "?" in a) for a in sources]
@@ -620,12 +627,24 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                 f"{a} must be the only source: ingest it on its own, "
                 "then the files")
     batch = len(sources) > 1 or is_glob[0]
+    # A file of entries is a library to look each source up in. A file with
+    # one entry is that entry, when there is one source for it to describe.
+    library = None
+    if bibtex and bib_path is not None and (batch or entry_count > 1):
+        from crucible.library import BibLibrary
+        library = BibLibrary(bibtex, bib_path.name)
+        bibtex = None
+        if library.malformed:
+            click.echo(f"Warning: {library.malformed} entries in {bib_path} cannot be "
+                       "read (unbalanced braces or no key) and are ignored", err=True)
+    elif keep_key:
+        key = bibtex_mod.first_entry(bibtex).key
     if batch:
         # These describe one source; applied to every file they would give
         # them all the same title, entry or DOI.
         per_file = [opt for opt, value in (
             ("--title", title), ("--url", url), ("--doi", doi), ("--bibtex", bibtex),
-            ("--key", key is not None and not keep_key),
+            ("--key", key is not None),
         ) if value]
         if per_file:
             raise click.UsageError(
@@ -643,6 +662,10 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
             raise click.BadParameter(str(e), param_hint="'--agent'")
 
     root = get_root()
+    try:
+        cite_key_format(root)   # refuse a bad config.toml once, not per file
+    except ValueError as e:
+        raise click.ClickException(str(e))
     db = get_db(root)
     # Cite keys of the sources this run added, for --distill.
     new_keys: list[str] = []
@@ -658,6 +681,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
             title=title, source_type=source_type, shareable=shareable,
             url=url, date=date, authors=list(author) if author else None,
             doi=doi, bibtex=bibtex, restore=restore, key=key,
+            library=library, keep_library_key=keep_key,
         )
         kwargs.update(overrides)
         try:
@@ -751,7 +775,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                         root=root, db=db, source_path=p,
                         title=None, source_type=source_type, shareable=shareable,
                         url=None, date=date, authors=list(author) if author else None,
-                        restore=restore,
+                        restore=restore, library=library, keep_library_key=keep_key,
                     ))
                     for warning in result.get("warnings", ()):
                         click.echo(f"  Warning: {p}: {warning}", err=True)
@@ -759,6 +783,8 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                         click.echo(f"  DUP  {result['title']} (identical to existing source, skipped)")
                     else:
                         click.echo(f"  [{result['source_id']}] {result['title']} ({result['source_type']})")
+                        if result.get("matched"):
+                            click.echo(f"      {result['cite_key']}: matched {result['matched']}")
                 except Exception as e:
                     click.echo(f"  SKIP {p}: {e}", err=True)
             if not then_distill:
@@ -891,6 +917,8 @@ def _print_ingest_result(result: dict):
     for warning in result.get("warnings", ()):
         click.echo(f"Warning: {warning}", err=True)
     click.echo(f"Ingested: {result['title']}")
+    if result.get("matched"):
+        click.echo(f"  Matched: {result['matched']}")
     click.echo(f"  Source ID: {result['source_id']}")
     click.echo(f"  Cite key: {result['cite_key']}")
     click.echo(f"  Type: {result['source_type']} ({'shareable' if result['shareable'] else 'external'})")
@@ -6048,7 +6076,8 @@ Options:
   --date TEXT               ISO date (default: today)
   -a, --author TEXT         Author(s), repeatable
   --doi TEXT                DOI; the full BibTeX entry is fetched from doi.org
-  --bibtex TEXT             A BibTeX entry to use for the source
+  --bibtex TEXT             A BibTeX entry to use for the source, or @file.bib;
+                            sources are looked up in a file of many entries
   --key KEY                 Cite key to use instead of a generated one
   --keep-key                Use the --bibtex entry's own cite key
   -f, --filename TEXT       Filename for stdin input
@@ -6062,6 +6091,7 @@ Examples:
   curl -s URL | pandoc -t org | crucible ingest - -t "Title" --type web
   crucible ingest paper.pdf --doi 10.1038/s41586-020-2649-2
   crucible ingest paper.pdf --bibtex "@article{x, title={...}, year={2024}}"
+  crucible ingest "papers/*.pdf" --bibtex @library.bib --keep-key
 
 Auto-detection:
   .pdf -> pdf (external)     .org -> notebook (shareable)
@@ -6074,10 +6104,18 @@ for a DOI found in the text), or a minimal entry from the options. The
 cite key is made unique against existing sources and bib entries
 (smith2024, smith2024a, ...), unless you choose it with --key or keep the
 --bibtex entry's with --keep-key; a chosen key that is already in use is
-an error. The entry's `file` field records the
-stored copy. The sources-table row is described by that entry, so a fresh
-clone rebuilds the same row. Ingest prints the cite key: put it in the
-SOURCE_KEYS of the articles you distill from the source.
+an error. For keys like soetaert-1996-model-early, as org-ref makes them,
+put `cite_key_format = "org-ref"` in .crucible/config.toml.
+
+With --bibtex @library.bib, each source's entry is found by DOI, or by a
+PDF being named for the entry's key, and its title is checked against the
+text. A source with no match is ingested as usual, with a warning. The
+library is never changed.
+
+The entry's `file` field records the stored copy. The sources-table row
+is described by that entry, so a fresh clone rebuilds the same row. Ingest
+prints the cite key: put it in the SOURCE_KEYS of the articles you distill
+from the source.
 
 Sources are sealed: the entry's `sha256` field is the hash of the stored
 file, and `crucible lint` reports a source whose file has changed

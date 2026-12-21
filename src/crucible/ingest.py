@@ -17,6 +17,7 @@ import unicodedata
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.error import URLError
 from glob import escape as glob_escape
 from urllib.parse import quote
@@ -24,12 +25,17 @@ from urllib.request import Request, urlopen
 
 from filelock import FileLock
 
+from crucible import autokey
 from crucible import bibtex as bibtex_mod
+from crucible.config import cite_key_format
 from crucible.database import CrucibleDB
 from crucible.orgparse import (
     comma_parts, is_citable_key, parse_org_file, source_keys as split_source_keys,
 )
 from crucible.wikiwalk import wiki_article_files
+
+if TYPE_CHECKING:
+    from crucible.library import BibLibrary
 
 
 def detect_source_type(path: Path) -> str:
@@ -420,6 +426,23 @@ def generate_cite_key(title: str, authors: list[str] | None, date: str | None) -
     stop = {"the", "a", "an", "of", "on", "in", "for", "and", "to", "with"}
     word = next((w for w in words if w not in stop), words[0] if words else "unknown")
     return f"{word}{year}"
+
+
+def generate_org_ref_key(title: str, authors: list[str] | None, date: str | None) -> str:
+    """Generate a cite key in org-ref's style, e.g. soetaert-1996-model-early.
+
+    Falls back to generate_cite_key when neither an author nor a title word
+    can be used.
+    """
+    year = (date or "")[:4]
+    if not re.fullmatch(r"\d{4}", year):
+        year = "nd"
+    name = autokey.surname(authors[0]).lower() if authors and authors[0] else ""
+    parts = [re.sub(r"[^a-z0-9-]", "", ascii_fold(p.lower())).strip("-")
+             for p in (name, *autokey.title_words(title or ""))]
+    if not any(parts):
+        return generate_cite_key(title, authors, date)
+    return "-".join(p for p in (parts[0], year, *parts[1:]) if p)
 
 
 def _bib_value(value: str) -> str:
@@ -1729,6 +1752,16 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
     )
 
 
+def _check_citable(key: str) -> None:
+    """Raise ValueError if org-ref citations of `key` could not be read back."""
+    if not is_citable_key(key):
+        raise ValueError(
+            f"{key!r} cannot be used as a cite key: use letters, digits and "
+            "_ - + / : . (not ending in : or .), so that org-ref citations "
+            "of it can be read. Choose another with --key"
+        )
+
+
 def ingest_source(
     root: Path,
     db: CrucibleDB,
@@ -1744,6 +1777,8 @@ def ingest_source(
     restore: bool = False,
     key_base: str | None = None,
     key: str | None = None,
+    library: "BibLibrary | None" = None,
+    keep_library_key: bool = False,
 ) -> dict:
     """Ingest a source file into Crucible.
 
@@ -1753,6 +1788,11 @@ def ingest_source(
     key, when given, is the cite key itself: a ValueError is raised, and
     nothing is written, when it cannot be cited or is already in use. A
     file that is already a source keeps the key it has.
+
+    library is a bibliography to look for the source's entry in, when no
+    bibtex is given. An entry that matches is used as bibtex would be, and
+    with keep_library_key its key is used as key would be. The result's
+    "matched" says which entry was used and why; finding none is a warning.
 
     A file stored under the name of an existing source whose file is
     missing is restored into that source when its DOI, title or text
@@ -1771,7 +1811,7 @@ def ingest_source(
     # not something to ignore silently.
     supplied_entry = None
     if bibtex:
-        supplied_entry = bibtex_mod.first_entry(bibtex)
+        supplied_entry = next(iter(bibtex_mod.expanded_entries(bibtex)), None)
         if supplied_entry is None:
             raise ValueError("The --bibtex value is not a complete BibTeX entry "
                              "(it holds no @type{key, ...} entry, or its braces "
@@ -1780,12 +1820,9 @@ def ingest_source(
             raise ValueError("The --bibtex value holds more than one BibTeX entry; "
                              "pass exactly one entry per ingested source")
     date = validate_date(date)
-    if key is not None and not is_citable_key(key):
-        raise ValueError(
-            f"{key!r} cannot be used as a cite key: use letters, digits and "
-            "_ - + / : . (not ending in : or .), so that org-ref citations "
-            "of it can be read. Choose another with --key"
-        )
+    if key is not None:
+        _check_citable(key)
+    key_format = cite_key_format(root)
 
     # If this exact file (same content hash) was already ingested, skip it:
     # don't copy, append bib, or add a duplicate DB row. Return the existing
@@ -1835,21 +1872,40 @@ def ingest_source(
     # entry) runs before anything is written, from the original file.
     text = extract_text(source_path)
 
+    warnings: list[str] = []
+    matched = None
+    if library is not None and supplied_entry is None:
+        match = library.match(source_path, source_type, text, doi=doi, key=key)
+        if match.entry is None:
+            warnings.append(f"{match.why}; ingested without an entry from {library.name}")
+        else:
+            supplied_entry = match.entry
+            matched = f"{match.entry.key} in {library.name}, by {match.why}"
+            if keep_library_key:
+                key = match.entry.key
+                _check_citable(key)
+
     # If no DOI was supplied, try to recover one from the document text so we
     # can fetch a complete, correctly-typed entry instead of a bare @misc.
     doi_given = bool(doi)
-    if not doi and may_carry_own_doi(source_type, source_path):
+    if matched and not doi:
+        # A DOI in the text may be one the paper cites: use the entry's.
+        doi = supplied_entry.get("doi")
+    elif not doi and may_carry_own_doi(source_type, source_path):
         doi = extract_doi_from_text(text)
 
     # The bib entry. Preference order:
-    #   1. user-provided --bibtex string
+    #   1. user-provided --bibtex entry, or the one matched in the library
     #   2. fetched from doi.org content negotiation (real entry type + fields)
     #   3. minimal entry from known metadata
     # Its key is a placeholder until the real one is chosen under the lock.
     placeholder = "crucible-pending-key"
     bib_entry = None
-    warnings: list[str] = []
     if supplied_entry is not None:
+        parent = supplied_entry.get("crossref")
+        if parent and parent not in _keys_in_use(db, root):
+            warnings.append(f"the entry takes fields from {parent} by crossref, "
+                            "and that entry was not copied")
         # Only the entry itself: any comment or preamble before it is dropped.
         bib_entry = replace_cite_key(supplied_entry.text, placeholder)
     elif doi:
@@ -1892,6 +1948,8 @@ def ingest_source(
     if title is None:
         title = known.get("title") or extract_title(source_path, text)
     key_authors = authors or _authors_from_bib(known.get("author", "")) or None
+    if key_authors is None and key_format == "org-ref":
+        key_authors = _authors_from_bib(known.get("editor", "")) or None
     date_given = date is not None
     entry_year = (known.get("date") or known.get("year") or "")[:4]
     if date is None:
@@ -1907,7 +1965,8 @@ def ingest_source(
             )
     else:
         key_date = date
-    base_key = key or key_base or generate_cite_key(title, key_authors, key_date)
+    generate = generate_org_ref_key if key_format == "org-ref" else generate_cite_key
+    base_key = key or key_base or generate(title, key_authors, key_date)
     if key and key in _keys_cited_in_wiki(root):
         # A generated key avoids these (see _unique_cite_key); a chosen one
         # may be meant to supply the source an article already cites.
@@ -2077,4 +2136,5 @@ def ingest_source(
         "date": date,
         "duplicate": False,
         "warnings": warnings,
+        "matched": matched,
     }
