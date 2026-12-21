@@ -202,8 +202,8 @@ def test_sync_during_ingest_waits_for_the_row(kb, tmp_path, monkeypatch):  # noq
         finally:
             other.close()
 
-    def append_then_sync(root, db, base, entry):
-        key = real(root, db, base, entry)
+    def append_then_sync(root, db, base, entry, **kwargs):
+        key = real(root, db, base, entry, **kwargs)
         # A concurrent `crucible sync`, given a second to run in the window
         # between the entry and the row.
         thread = threading.Thread(target=sync)
@@ -233,13 +233,13 @@ def test_disk_scan_row_made_during_ingest_is_adopted(kb, tmp_path, monkeypatch):
     # indexes it from the disk scan; ingest takes that row over.
     real = ingest_module.append_bib_entry_unique_key
 
-    def sync_then_append(root, db, base, entry):
+    def sync_then_append(root, db, base, entry, **kwargs):
         other = CrucibleDB(root / ".crucible" / "crucible.db")
         try:
             ingest_module.reconcile_sources(root, other)
         finally:
             other.close()
-        return real(root, db, base, entry)
+        return real(root, db, base, entry, **kwargs)
 
     monkeypatch.setattr(ingest_module, "append_bib_entry_unique_key", sync_then_append)
     (tmp_path / "notes.org").write_text("#+TITLE: Lab notes\n\nfirst run\n")

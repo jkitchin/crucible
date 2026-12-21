@@ -122,7 +122,9 @@ entry is fetched from doi.org (a DOI found near the start of a PDF or web
 page is used too, when its title matches; never one in a deck or Word file). Use
 `--bibtex` to supply an entry yourself. Ingest prints the **cite key**
 (e.g. `smith2024`, or `smith2024a` when that key is taken). That key is what
-goes in `SOURCE_KEYS` and in `cite:` links. The entry's `file` field records
+goes in `SOURCE_KEYS` and in `cite:` links. When the user has their own
+BibTeX entry or key scheme, add `--keep-key` to keep the `--bibtex` entry's
+key, or pass `--key KEY`; a key already in use is an error. The entry's `file` field records
 the stored copy, so a fresh clone can rebuild the database from the bib.
 Re-ingesting a gitignored external file there restores it into its source
 when its DOI or title matches; if ingest refuses because only the name
