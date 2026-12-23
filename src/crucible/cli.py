@@ -530,11 +530,15 @@ def init(root):
 @click.option("--restore", is_flag=True,
               help="The file is the missing stored copy of the existing source "
                    "with its name: restore it without checking its DOI or title")
-@click.option("--bibtex", default=None,
+@click.option("--bibtex", multiple=True,
               help="Full BibTeX entry (overrides DOI lookup and auto-generation). "
                    "Pass a path with --bibtex @file.bib to read from a file. A file "
                    "with many entries is a library: each source's entry is looked up "
-                   "in it by DOI, or by a PDF's name being the entry's key")
+                   "in it by DOI, or by a PDF's name being the entry's key. Repeat "
+                   "--bibtex @file.bib to search several libraries, in order "
+                   "(default: `libraries` in the user config)")
+@click.option("--no-libraries", is_flag=True,
+              help="Don't look sources up in the libraries the user config names")
 @click.option("--key", default=None,
               help="Cite key to give the source (default: generated, e.g. smith2024). "
                    "An error if it is already in use")
@@ -547,10 +551,11 @@ def init(root):
               help="Filename for stdin input (default: derived from title or timestamp)")
 @click.option("--distill", "then_distill", is_flag=True,
               help="Then distill the new sources with an agent (see `crucible distill`)")
-@click.option("--agent", envvar="CRUCIBLE_AGENT", default="claude",
-              show_envvar=True, help="The agent --distill runs (default: claude)")
+@click.option("--agent", envvar="CRUCIBLE_AGENT", default=None,
+              show_envvar=True, help="The agent --distill runs (default: `agent` "
+                                     "in the user config, else claude)")
 def ingest(sources, title, source_type, shareable, url, date, author, doi, restore,
-           bibtex, key, keep_key, link, filename, then_distill, agent):
+           bibtex, no_libraries, key, keep_key, link, filename, then_distill, agent):
     """Ingest sources into Crucible.
 
     SOURCES are file paths, a URL, glob patterns, or - (the default) for
@@ -577,24 +582,46 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
 
       crucible ingest "papers/*.pdf" --bibtex @library.bib --keep-key
 
+      crucible ingest "papers/*.pdf" --bibtex @mine.bib --bibtex @group.bib
+
       crucible ingest paper.pdf --distill
     """
     import glob as globmod
     import sys
     import tempfile
 
-    from crucible.config import cite_key_format
+    from crucible.config import cite_key_format, user_settings
     from crucible.ingest import slugify, validate_date
 
     try:
         date = validate_date(date)
     except ValueError as e:
         raise click.BadParameter(str(e), param_hint="'--date'")
+    try:
+        settings = user_settings()
+    except ValueError as e:
+        raise click.ClickException(str(e))
 
     # --bibtex @file.bib reads bibtex from a file. A literal entry starts
     # with @type{ or @type( ; anything else after the @ is a path.
+    # Several --bibtex are libraries, searched in the order given.
+    def is_file_arg(value: str) -> bool:
+        return value.startswith("@") and not _BIB_ENTRY_HEAD_RE.match(value)
+
+    library_paths: list[Path] = []
+    if len(bibtex) > 1:
+        if not all(is_file_arg(v) for v in bibtex):
+            raise click.UsageError(
+                "Several --bibtex must each be a file of entries (--bibtex @file.bib), "
+                "searched in order; a literal entry describes one source")
+        library_paths = [Path(v[1:]) for v in bibtex]
+        bibtex = None
+    else:
+        bibtex = bibtex[0] if bibtex else None
+        if bibtex is None and not no_libraries:
+            library_paths = settings.get("libraries", [])
     bib_path = None
-    if bibtex and bibtex.startswith("@") and not _BIB_ENTRY_HEAD_RE.match(bibtex):
+    if bibtex and is_file_arg(bibtex):
         bib_path = Path(bibtex[1:])
         if not bib_path.exists():
             raise click.ClickException(f"BibTeX file not found: {bib_path}")
@@ -619,8 +646,9 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
     if keep_key:
         if key is not None:
             raise click.UsageError("--key and --keep-key cannot be used together")
-        if not bibtex:
-            raise click.UsageError("--keep-key needs --bibtex: it keeps that entry's key")
+        if not bibtex and not library_paths:
+            raise click.UsageError("--keep-key needs --bibtex, or libraries in the "
+                                   "user config: it keeps the entry's key")
 
     sources = sources or ("-",)
     is_glob = [("*" in a or "?" in a) for a in sources]
@@ -641,12 +669,12 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
     # one entry is that entry, when there is one source for it to describe.
     library = None
     if bibtex and bib_path is not None and (batch or entry_count > 1):
-        from crucible.library import BibLibrary
-        library = BibLibrary(bibtex, bib_path.name)
+        library = _open_library(bib_path, bibtex)
         bibtex = None
-        if library.malformed:
-            click.echo(f"Warning: {library.malformed} entries in {bib_path} cannot be "
-                       "read (unbalanced braces or no key) and are ignored", err=True)
+    elif library_paths:
+        from crucible.library import LibrarySet
+        libraries = [_open_library(p) for p in library_paths]
+        library = libraries[0] if len(libraries) == 1 else LibrarySet(libraries)
     elif keep_key:
         key = bibtex_mod.first_entry(bibtex).key
     if batch:
@@ -666,6 +694,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
 
     if then_distill:
         from crucible.distill import describe_agent
+        agent = agent or settings.get("agent", "claude")
         try:
             describe_agent(agent)
         except ValueError as e:
@@ -824,6 +853,23 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
         click.get_current_context().invoke(
             distill, sources=tuple(new_keys), all_undigested=False, agent=agent,
             dry_run=False, yes=True, timeout=None)
+
+
+def _open_library(path: Path, text: str | None = None):
+    """The BibTeX library in the file at path (whose text, if read, is text)."""
+    from crucible import bibtex as bibtex_mod
+    from crucible.library import BibLibrary
+    if text is None:
+        if not path.is_file():
+            raise click.ClickException(f"BibTeX file not found: {path}")
+        text = _read_bibtex_export(path)
+        if bibtex_mod.first_entry(text) is None:
+            raise click.ClickException(f"{path} holds no BibTeX entries")
+    library = BibLibrary(text, path.name)
+    if library.malformed:
+        click.echo(f"Warning: {library.malformed} entries in {path} cannot be "
+                   "read (unbalanced braces or no key) and are ignored", err=True)
+    return library
 
 
 def _read_bibtex_export(path: Path) -> str:
@@ -2892,10 +2938,11 @@ def _run_distill(root: Path, sources: list[dict], agent: str, dry_run: bool,
 @click.argument("sources", nargs=-1, shell_complete=_complete.source_keys)
 @click.option("--all", "all_undigested", is_flag=True,
               help="Distill every source no article cites yet")
-@click.option("--agent", envvar="CRUCIBLE_AGENT", default="claude",
-              show_default=True, show_envvar=True,
+@click.option("--agent", envvar="CRUCIBLE_AGENT", default=None,
+              show_envvar=True,
               help="claude, codex, gemini, or a command template "
-                   "(see Agents above)")
+                   "(see Agents above; default: `agent` in the user config, "
+                   "else claude)")
 @click.option("--dry-run", "-n", is_flag=True,
               help="Show the sources and prompts without running the agent")
 @click.option("--yes", "-y", is_flag=True,
@@ -2937,8 +2984,14 @@ def distill(sources, all_undigested, agent, dry_run, yes, timeout):
     """
     from crucible.distill import describe_agent
 
+    from crucible.config import default_agent
+
     if not sources and not all_undigested:
         raise click.UsageError("Name the sources to distill, or pass --all.")
+    try:
+        agent = agent or default_agent()
+    except ValueError as e:
+        raise click.ClickException(str(e))
     try:
         shown_agent = describe_agent(agent)
     except ValueError as e:
@@ -6146,7 +6199,9 @@ Options:
   -a, --author TEXT         Author(s), repeatable
   --doi TEXT                DOI; the full BibTeX entry is fetched from doi.org
   --bibtex TEXT             A BibTeX entry to use for the source, or @file.bib;
-                            sources are looked up in a file of many entries
+                            sources are looked up in a file of many entries;
+                            repeat it to search several files in order
+  --no-libraries            Don't use the libraries the user config names
   --key KEY                 Cite key to use instead of a generated one
   --keep-key                Use the --bibtex entry's own cite key
   --link                    Store a symlink to the file instead of a copy
@@ -6162,6 +6217,7 @@ Examples:
   crucible ingest paper.pdf --doi 10.1038/s41586-020-2649-2
   crucible ingest paper.pdf --bibtex "@article{x, title={...}, year={2024}}"
   crucible ingest "papers/*.pdf" --bibtex @library.bib --keep-key
+  crucible ingest "papers/*.pdf" --bibtex @mine.bib --bibtex @group.bib
 
 Auto-detection:
   .pdf -> pdf (external)     .org -> notebook (shareable)
@@ -6181,6 +6237,14 @@ With --bibtex @library.bib, each source's entry is found by DOI, or by a
 PDF being named for the entry's key, and its title is checked against the
 text. A source with no match is ingested as usual, with a warning. The
 library is never changed.
+Repeat --bibtex @file.bib to search several libraries, in order: the first
+with an entry wins.
+
+Your user config (~/.config/crucible/config.toml, or $CRUCIBLE_CONFIG) can
+hold defaults for every project: `libraries = ["~/lit/main.bib", ...]`,
+searched when no --bibtex is given (--no-libraries turns them off);
+`agent = "codex"` for distilling; and `cite_key_format`, used where the
+project's .crucible/config.toml does not set it.
 
 With --link, a PDF or other external source stays where it is and only a
 symlink to it is stored. The file is never moved, changed or deleted, also
