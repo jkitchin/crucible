@@ -547,6 +547,10 @@ def init(root):
 @click.option("--link", is_flag=True,
               help="Store a symlink to the file instead of a copy. The file itself is "
                    "never moved, changed or deleted. For external sources only")
+@click.option("--extractor", default=None,
+              help="Program that makes a PDF's text for distilling: pdftotext, "
+                   "markitdown, docling, marker, mineru, or a command with {input} "
+                   "(default: pdf_extractor in the user config, else pdftotext)")
 @click.option("--filename", "-f", default=None,
               help="Filename for stdin input (default: derived from title or timestamp)")
 @click.option("--distill", "then_distill", is_flag=True,
@@ -555,7 +559,8 @@ def init(root):
               show_envvar=True, help="The agent --distill runs (default: `agent` "
                                      "in the user config, else claude)")
 def ingest(sources, title, source_type, shareable, url, date, author, doi, restore,
-           bibtex, no_libraries, key, keep_key, link, filename, then_distill, agent):
+           bibtex, no_libraries, key, keep_key, link, extractor, filename, then_distill,
+           agent):
     """Ingest sources into Crucible.
 
     SOURCES are file paths, a URL, glob patterns, or - (the default) for
@@ -601,6 +606,15 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
         settings = user_settings()
     except ValueError as e:
         raise click.ClickException(str(e))
+    from crucible import extractors
+    if extractor is not None:
+        try:
+            extractors.describe(extractor)
+        except ValueError as e:
+            raise click.BadParameter(str(e), param_hint="'--extractor'")
+    else:
+        extractor = settings.get("pdf_extractor")
+    extract_timeout = settings.get("extract_timeout")
 
     # --bibtex @file.bib reads bibtex from a file. A literal entry starts
     # with @type{ or @type( ; anything else after the @ is a path.
@@ -721,6 +735,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
             url=url, date=date, authors=list(author) if author else None,
             doi=doi, bibtex=bibtex, restore=restore, key=key,
             library=library, keep_library_key=keep_key, link=link,
+            extractor=extractor, extract_timeout=extract_timeout,
         )
         kwargs.update(overrides)
         try:
@@ -816,7 +831,7 @@ def ingest(sources, title, source_type, shareable, url, date, author, doi, resto
                         title=None, source_type=source_type, shareable=shareable,
                         url=None, date=date, authors=list(author) if author else None,
                         restore=restore, library=library, keep_library_key=keep_key,
-                        link=link,
+                        link=link, extractor=extractor, extract_timeout=extract_timeout,
                     ))
                     for warning in result.get("warnings", ()):
                         click.echo(f"  Warning: {p}: {warning}", err=True)
@@ -984,7 +999,8 @@ def _print_ingest_result(result: dict):
     if result.get("linked_to"):
         click.echo(f"  Links to: {result['linked_to']}")
     if result['text_length'] > 0:
-        click.echo(f"  Extracted: {result['text_length']} chars")
+        via = f" (by {result['extractor']})" if result.get("extractor") else ""
+        click.echo(f"  Extracted: {result['text_length']} chars{via}")
     else:
         click.echo("  Warning: no text extracted")
     click.echo()
@@ -3551,6 +3567,122 @@ def _is_own_sidecar(root: Path, db, src: dict, disk_path: Path, sidecar: Path) -
                 == extract_text(disk_path).split())
     except Exception:
         return False
+
+
+@cli.command()
+@click.argument("sources", nargs=-1, shell_complete=_complete.source_keys)
+@click.option("--all", "every", is_flag=True, help="Every source whose file is a PDF")
+@click.option("--extractor", default=None,
+              help="pdftotext, markitdown, docling, marker, mineru, or a command "
+                   "with {input} (default: pdf_extractor in the user config, else "
+                   "pdftotext)")
+@click.option("--force", is_flag=True,
+              help="Also replace a <stem>.txt that crucible cannot tell it wrote")
+def reextract(sources, every, extractor, force):
+    """Extract the text of sources again, replacing their text sidecars.
+
+    SOURCES are cite keys, paths or fragments, as for `crucible source`;
+    --all takes every source whose stored file is a PDF. Use it to try
+    another PDF extractor on sources already ingested, or to give old
+    sources a better one. Only the <stem>.txt sidecar the agent distills
+    from changes: the source itself, its bib entry and its seal do not.
+
+    A sidecar crucible did not write (your own <stem>.txt) is left alone
+    unless --force is given. When the extractor fails, the old sidecar is
+    kept. Articles are not changed: distill the source again to use the
+    new text.
+
+    \b
+    Examples:
+      crucible reextract smith2024 --extractor docling
+      crucible reextract --all --extractor marker
+      crucible reextract smith2024 --extractor 'my-pdf2md {input}'
+
+    Exits 1 if any source's text could not be extracted.
+    """
+    import subprocess
+
+    from crucible import extractors
+    from crucible.config import user_settings
+    from crucible.ingest import _sidecar_path, atomic_write_text, extract_text, file_sha256
+
+    if not sources and not every:
+        raise click.UsageError("Name the sources to extract again, or pass --all.")
+    try:
+        settings = user_settings()
+    except ValueError as e:
+        raise click.ClickException(str(e))
+    if extractor is None:
+        extractor = settings.get("pdf_extractor")
+    try:
+        shown = extractors.describe(extractor)
+    except ValueError as e:
+        raise click.BadParameter(str(e), param_hint="'--extractor'")
+    timeout = settings.get("extract_timeout")
+
+    root = get_root()
+    db = get_db(root)
+    try:
+        if every:
+            chosen = [src for src in db.list_sources()
+                      if src["path"].lower().endswith(".pdf")]
+        else:
+            chosen, seen = [], set()
+            for arg in sources:
+                src = _find_source(root, db, arg)
+                if src["id"] not in seen:
+                    seen.add(src["id"])
+                    chosen.append(src)
+        if not chosen:
+            click.echo("No PDF sources.")
+            return
+        click.echo(f"Extractor: {shown}")
+        done, failed = 0, 0
+        for src in chosen:
+            key = _source_key(src)
+            path = root / src["path"]
+            sidecar = _sidecar_path(path)
+            if not path.exists():
+                click.echo(f"  SKIP {key}: its file {src['path']} is missing", err=True)
+                continue
+            if sidecar == path:
+                click.echo(f"  SKIP {key}: a .txt source is its own text", err=True)
+                continue
+            if (sidecar.exists() and not force
+                    and not _is_own_sidecar(root, db, src, path, sidecar)):
+                click.echo(f"  SKIP {key}: {sidecar.name} is not one crucible wrote "
+                           "(--force replaces it)", err=True)
+                continue
+            # The extractor makes a PDF's text; other files have one reader.
+            use = path.suffix.lower() == ".pdf" and not extractors.is_default(extractor)
+            try:
+                text = extractors.run(extractor, path, timeout) if use else extract_text(path)
+            except (extractors.ExtractorError, OSError, subprocess.SubprocessError) as e:
+                failed += 1
+                click.echo(f"  FAIL {key}: {e}; its sidecar is unchanged", err=True)
+                continue
+            if not text.strip():
+                failed += 1
+                click.echo(f"  FAIL {key}: no text was extracted; its sidecar is "
+                           "unchanged", err=True)
+                continue
+            atomic_write_text(sidecar, text)
+            metadata = _source_metadata(src)
+            metadata["text_hash"] = file_sha256(sidecar)
+            if use:
+                metadata["extractor"] = extractor
+            else:
+                metadata.pop("extractor", None)
+            db.update_source(src["id"], metadata=metadata)
+            done += 1
+            click.echo(f"  {key}: {len(text)} chars")
+    finally:
+        db.close()
+    click.echo(f"Extracted {done} of {len(chosen)} source(s).")
+    if failed:
+        raise SystemExit(1)
+    if done:
+        click.echo("Distill the sources again to use the new text.")
 
 
 @cli.command()
@@ -6205,6 +6337,7 @@ Options:
   --key KEY                 Cite key to use instead of a generated one
   --keep-key                Use the --bibtex entry's own cite key
   --link                    Store a symlink to the file instead of a copy
+  --extractor TEXT          Program that makes a PDF's text (default: pdftotext)
   -f, --filename TEXT       Filename for stdin input
 
 Examples:
@@ -6245,6 +6378,12 @@ hold defaults for every project: `libraries = ["~/lit/main.bib", ...]`,
 searched when no --bibtex is given (--no-libraries turns them off);
 `agent = "codex"` for distilling; and `cite_key_format`, used where the
 project's .crucible/config.toml does not set it.
+
+A PDF's text is made with pdftotext unless --extractor (or `pdf_extractor`
+in the user config) names another: markitdown, docling, marker, mineru, or
+a command with {input} (and {output} for a folder it writes Markdown to).
+Its text goes only to the <stem>.txt sidecar; DOI and title detection still
+read pdftotext's. `crucible reextract` redoes the text of existing sources.
 
 With --link, a PDF or other external source stays where it is and only a
 symlink to it is stored. The file is never moved, changed or deleted, also
@@ -6339,6 +6478,7 @@ Structured queries:
   crucible orphans                     Articles with no incoming links
   crucible undigested                  Sources not yet distilled
   crucible distill KEY... | --all      Distill sources by running an agent
+  crucible reextract KEY... | --all    Extract sources' text again (another PDF extractor)
 
   Article and source paths may be relative to the project root (as
   shown), to the current directory, to .crucible/ (wiki/concepts/x.org),

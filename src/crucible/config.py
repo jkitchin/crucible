@@ -7,7 +7,8 @@ how cite keys are generated.
 The user file (~/.config/crucible/config.toml, or $XDG_CONFIG_HOME/crucible/
 config.toml, or the path in $CRUCIBLE_CONFIG) holds one person's defaults
 for every project: the libraries to look sources up in, the agent to
-distill with, and the cite key format for projects that do not set one.
+distill with, the program that extracts a PDF's text (and how long it may
+take), and the cite key format for projects that do not set one.
 A project's own setting always wins over the user's.
 """
 
@@ -21,7 +22,8 @@ CONFIG_FILE = Path(".crucible") / "config.toml"
 CITE_KEY_FORMATS = ("default", "org-ref")
 
 PROJECT_SETTINGS = ("cite_key_format",)
-USER_SETTINGS = ("cite_key_format", "libraries", "agent")
+USER_SETTINGS = ("cite_key_format", "libraries", "agent", "pdf_extractor",
+                 "extract_timeout")
 
 
 def user_config_path() -> Path:
@@ -77,6 +79,19 @@ def user_settings() -> dict:
     agent = settings.get("agent")
     if agent is not None and not (isinstance(agent, str) and agent.strip()):
         raise ValueError(f"agent in {path} must be a non-empty string")
+    extractor = settings.get("pdf_extractor")
+    if extractor is not None:
+        from crucible import extractors
+        if not isinstance(extractor, str):
+            raise ValueError(f"pdf_extractor in {path} must be a string")
+        try:
+            extractors.describe(extractor)
+        except ValueError as e:
+            raise ValueError(f"pdf_extractor in {path}: {e}")
+    timeout = settings.get("extract_timeout")
+    if timeout is not None and (isinstance(timeout, bool)
+                                or not isinstance(timeout, (int, float)) or timeout <= 0):
+        raise ValueError(f"extract_timeout in {path} must be a number of seconds")
     return settings
 
 

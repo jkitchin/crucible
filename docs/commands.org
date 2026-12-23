@@ -104,6 +104,7 @@ several.
 | =--key KEY= | Cite key to use instead of a generated one |
 | =--keep-key= | Use the =--bibtex= entry's own cite key |
 | =--link= | Store a symlink to the file instead of a copy (external sources) |
+| =--extractor TEXT= | Program that makes a PDF's text (see /PDF text/ below) |
 | =--restore= | The file is the missing stored copy of the source with its name |
 | =-f=, =--filename TEXT= | Filename for stdin input |
 | =--distill= | Then distill the new sources (see =crucible distill=) |
@@ -174,6 +175,33 @@ config (see below); =--bibtex= replaces them for one run, and
 =@string= macros that an entry uses (=journal = jacs=) are written out in the
 copy, since =references.bib= does not define them.
 
+*PDF text.* A PDF's text, which the agent distills from, is extracted with
+=pdftotext= unless you choose another program with =pdf_extractor= in your
+user config or =--extractor= on the command line. Crucible runs it as a
+command and depends on none of them, so install the one you want:
+
+- =markitdown=, =docling=, =marker= (=marker_single=), =mineru=: run with
+  their usual options for Markdown output. Docling, Marker and MinerU keep
+  tables and reading order better, and Marker and MinerU write equations as
+  LaTeX, but they are much slower and download models on their first run.
+- Any other value is a command template, split as a shell would but run
+  without one: ={input}= is replaced by the PDF's path. With ={output}=,
+  the program gets an empty folder to write into and the Markdown file it
+  leaves there is the text; without it, the text is what it prints.
+
+#+BEGIN_SRC bash
+crucible ingest paper.pdf --extractor docling
+crucible ingest paper.pdf --extractor 'my-pdf2md --in {input} --out {output}'
+#+END_SRC
+
+The extractor's text goes only into the =<stem>.txt= sidecar. The DOI and
+title checks still read =pdftotext='s text, because layout extractors drop
+the page headers and footers where publishers print a paper's DOI. An
+extractor that is missing, fails or runs past =extract_timeout= leaves
+=pdftotext='s text in the sidecar, with a warning. Other file types keep
+crucible's own readers. To change the text of sources already ingested, use
+=crucible reextract=.
+
 *Using files where they are.* With =--link=, the stored source is a symlink
 to the original instead of a copy, for a PDF folder that several crucibles
 share. Crucible never moves, changes or deletes the original:
@@ -216,6 +244,8 @@ and is not committed:
 cite_key_format = "org-ref"     # for projects whose config.toml does not set it
 libraries = ["~/literature/main.bib", "~/literature/group.bib"]
 agent = "codex"                 # the default for distill and ingest --distill
+pdf_extractor = "docling"       # see PDF text below; default pdftotext
+extract_timeout = 900           # seconds an extractor may take (default 600)
 #+END_SRC
 
 - =libraries= are looked up, in order, by every ingest that has no
@@ -304,6 +334,29 @@ no =sha256= yet. An entry that is already sealed is never resealed, so a
 changed file stays reported; to accept a change deliberately, remove the
 entry's =sha256= field by hand and seal it again. A key not in
 =references.bib= is an error (exit 1).
+
+** =crucible reextract=
+
+Extract the text of sources again, replacing their =<stem>.txt= sidecars,
+for instance to try another PDF extractor (see /PDF text/ under =crucible
+ingest=) on sources already ingested.
+
+#+BEGIN_SRC bash
+crucible reextract smith2024 --extractor docling
+crucible reextract --all --extractor marker
+#+END_SRC
+
+| Option | Description |
+|-------------------+-------------------------------------------------------|
+| =--all= | Every source whose stored file is a PDF |
+| =--extractor TEXT= | Default: =pdf_extractor= in the user config, else pdftotext |
+| =--force= | Also replace a =<stem>.txt= crucible cannot tell it wrote |
+
+Only the sidecar changes; the source, its bib entry and its seal do not,
+and articles are not rewritten (distill the source again for that). A
+sidecar you wrote yourself is skipped unless =--force= is given, and when
+the extractor fails the old sidecar is kept. Exits 1 if any source's text
+could not be extracted.
 
 ** =crucible distill=
 
