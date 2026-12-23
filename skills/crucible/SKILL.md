@@ -129,7 +129,11 @@ bibliography, `crucible ingest "papers/*.pdf" --bibtex @library.bib --keep-key`
 looks up each PDF's entry (by DOI, or file name = key); repeat `--bibtex @file.bib`
 to search several libraries in order. Libraries named in the user's
 `~/.config/crucible/config.toml` (`libraries = [...]`) are searched when no
-`--bibtex` is given. Check the warnings for files that matched nothing. Add `--link` when the user wants PDFs left where
+`--bibtex` is given. Check the warnings for files that matched nothing. A PDF's
+text comes from pdftotext unless the user picked another extractor
+(`--extractor docling`, or `pdf_extractor` in the user config); a warning
+says when it failed and pdftotext's text was stored instead. `crucible
+reextract KEY --extractor X` redoes a source's text. Add `--link` when the user wants PDFs left where
 they are rather than copied. The entry's `file` field records
 the stored copy, so a fresh clone can rebuild the database from the bib.
 Re-ingesting a gitignored external file there restores it into its source

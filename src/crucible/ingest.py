@@ -123,6 +123,24 @@ def extract_text(path: Path) -> str:
         return ""
 
 
+def sidecar_text(path: Path, text: str, extractor: str | None = None,
+                 timeout: float | None = None) -> tuple[str, str | None, str | None]:
+    """The text to store in path's sidecar, given its extracted text.
+
+    A PDF's sidecar comes from the extractor when one other than pdftotext
+    is chosen (see crucible.extractors). Returns the text, the extractor
+    that made it (None for the default), and a warning when the extractor
+    failed and the default's text is stored instead.
+    """
+    from crucible import extractors
+    if extractors.is_default(extractor) or path.suffix.lower() != ".pdf":
+        return text, None, None
+    try:
+        return extractors.run(extractor, path, timeout), extractor, None
+    except extractors.ExtractorError as e:
+        return text, None, f"{e}; stored pdftotext's text instead"
+
+
 def _extract_via_pandoc(path: Path, input_format: str) -> str:
     """Extract text via pandoc for formats it supports."""
     if not shutil.which("pandoc"):
@@ -1712,7 +1730,8 @@ def _add_or_adopt_source(db: CrucibleDB, cite_key: str, **fields) -> int:
 
 def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
                     content_hash: str, text: str | None = None,
-                    link: bool | None = False) -> dict:
+                    link: bool | None = False, extractor: str | None = None,
+                    extract_timeout: float | None = None) -> dict:
     """Put source_path back as the missing stored file of the existing row src.
 
     This is the same source: on a fresh clone the gitignored external copy
@@ -1763,10 +1782,18 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
             text = extract_text(source_path)
         text_path = _sidecar_path(dest)
         wrote_text = False
-        if text and text_path != dest and _claim(text_path, created):
-            atomic_write_text(text_path, text)
-            metadata["text_hash"] = file_sha256(text_path)
-            wrote_text = True
+        warning = None
+        if text and text_path != dest and not text_path.exists():
+            text, used, warning = sidecar_text(source_path, text, extractor,
+                                               extract_timeout)
+            if _claim(text_path, created):
+                atomic_write_text(text_path, text)
+                metadata["text_hash"] = file_sha256(text_path)
+                if used:
+                    metadata["extractor"] = used
+                else:
+                    metadata.pop("extractor", None)
+                wrote_text = True
         if not _from_disk_scan(src):
             # A disk-scan row is keyed by the scan, not by ingest.
             metadata["content_hash"] = content_hash
@@ -1796,7 +1823,8 @@ def _restore_source(root: Path, db: CrucibleDB, src: dict, source_path: Path,
         restored=True,
         linked_to=str(source_path) if link else None,
         warnings=[(f"restored the missing stored file of existing source {key} "
-                   f"({src['path']}); its bib entry is unchanged")],
+                   f"({src['path']}); its bib entry is unchanged"),
+                  *([warning] if warning else [])],
     )
 
 
@@ -1828,6 +1856,8 @@ def ingest_source(
     library: "BibLibrary | LibrarySet | None" = None,
     keep_library_key: bool = False,
     link: bool | None = False,
+    extractor: str | None = None,
+    extract_timeout: float | None = None,
 ) -> dict:
     """Ingest a source file into Crucible.
 
@@ -1842,6 +1872,12 @@ def ingest_source(
     bibtex is given. An entry that matches is used as bibtex would be, and
     with keep_library_key its key is used as key would be. The result's
     "matched" says which entry was used and why; finding none is a warning.
+
+    extractor names the program a PDF's text sidecar is made with (see
+    crucible.extractors; None is pdftotext), run for at most
+    extract_timeout seconds. The DOI and title checks always read
+    pdftotext's text. An extractor that fails leaves pdftotext's text in
+    the sidecar, with a warning.
 
     With link=True the source is stored as a symlink to source_path, which
     is never changed, instead of a copy. link=None copies, but repairs the
@@ -1887,7 +1923,8 @@ def ingest_source(
     if existing is not None:
         if not (root / existing["path"]).is_file():
             return _restore_source(root, db, existing, source_path, content_hash,
-                                   link=link)
+                                   link=link, extractor=extractor,
+                                   extract_timeout=extract_timeout)
         return _source_result(root, existing, duplicate=True)
 
     # Detect type if not specified
@@ -1934,13 +1971,20 @@ def ingest_source(
             if problem:
                 raise ValueError(problem)
         return _restore_source(root, db, holder, source_path, content_hash, text,
-                               link=link)
+                               link=link, extractor=extractor,
+                               extract_timeout=extract_timeout)
 
     # Everything that can fail (text extraction, DOI lookup, building the
     # entry) runs before anything is written, from the original file.
+    # `text` is what the DOI and title checks read; `stored_text` is what
+    # the sidecar gets, which a chosen extractor may make instead.
     text = extract_text(source_path)
 
     warnings: list[str] = []
+    stored_text, extractor_used, problem = sidecar_text(
+        source_path, text, extractor, extract_timeout)
+    if problem:
+        warnings.append(problem)
     matched = None
     if library is not None and supplied_entry is None:
         match = library.match(source_path, source_type, text, doi=doi, key=key)
@@ -2103,7 +2147,7 @@ def ingest_source(
         write_sidecar = False
         if in_place:
             text_path = _sidecar_path(dest_path)
-            if text and text_path != dest_path:
+            if stored_text and text_path != dest_path:
                 write_sidecar = _claim(text_path, created)
         else:
             stem, suffix = dest_path.stem, dest_path.suffix
@@ -2121,7 +2165,7 @@ def ingest_source(
                         and (_claim_link(dest_path, source_path, created) if link
                              else _claim(dest_path, created))):
                     text_path = _sidecar_path(dest_path)
-                    if not text or text_path == dest_path:
+                    if not stored_text or text_path == dest_path:
                         break
                     if _claim(text_path, created):
                         write_sidecar = True
@@ -2141,7 +2185,7 @@ def ingest_source(
                 shutil.copyfileobj(src, dst)
             shutil.copystat(source_path, dest_path)
         if write_sidecar:
-            atomic_write_text(text_path, text)
+            atomic_write_text(text_path, stored_text)
 
         # The entry and the row are written under one hold of the bib lock.
         # A sync reconciles under that lock, so it never sees the entry
@@ -2169,6 +2213,8 @@ def ingest_source(
                 if write_sidecar:
                     # Lets delete tell this sidecar from a user's own <stem>.txt.
                     metadata["text_hash"] = file_sha256(text_path)
+                    if extractor_used:
+                        metadata["extractor"] = extractor_used
                 if doi:
                     metadata["doi"] = doi
                 source_id = _add_or_adopt_source(
@@ -2203,8 +2249,9 @@ def ingest_source(
         "shareable": shareable,
         "stored_path": str(dest_path),
         "relative_path": rel_path,
-        "text_path": str(text_path) if text and text_path else None,
-        "text_length": len(text),
+        "text_path": str(text_path) if stored_text and text_path else None,
+        "text_length": len(stored_text),
+        "extractor": extractor_used,
         "date": date,
         "duplicate": False,
         "warnings": warnings,
