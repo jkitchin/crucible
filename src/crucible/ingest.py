@@ -35,7 +35,7 @@ from crucible.orgparse import (
 from crucible.wikiwalk import wiki_article_files
 
 if TYPE_CHECKING:
-    from crucible.library import BibLibrary
+    from crucible.library import BibLibrary, LibrarySet
 
 
 def detect_source_type(path: Path) -> str:
@@ -1825,7 +1825,7 @@ def ingest_source(
     restore: bool = False,
     key_base: str | None = None,
     key: str | None = None,
-    library: "BibLibrary | None" = None,
+    library: "BibLibrary | LibrarySet | None" = None,
     keep_library_key: bool = False,
     link: bool | None = False,
 ) -> dict:
@@ -1948,7 +1948,7 @@ def ingest_source(
             warnings.append(f"{match.why}; ingested without an entry from {library.name}")
         else:
             supplied_entry = match.entry
-            matched = f"{match.entry.key} in {library.name}, by {match.why}"
+            matched = f"{match.entry.key} in {match.library or library.name}, by {match.why}"
             if keep_library_key:
                 key = match.entry.key
                 _check_citable(key)

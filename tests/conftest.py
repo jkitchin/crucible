@@ -17,6 +17,9 @@ def registry(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(home))
+    # The user's config file is found from these; a real one must not leak in.
+    for var in ("XDG_CONFIG_HOME", "CRUCIBLE_CONFIG", "CRUCIBLE_AGENT"):
+        monkeypatch.delenv(var, raising=False)
     reg = home / ".crucible"
     monkeypatch.setattr(registry_module, "REGISTRY_DIR", reg)
     monkeypatch.setattr(registry_module, "REGISTRY_PATH", reg / "registry.json")

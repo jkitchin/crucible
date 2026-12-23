@@ -1,8 +1,10 @@
 """Finding a source's entry in a bibliography the user already has.
 
 `crucible ingest *.pdf --bibtex @library.bib` looks each file up in the
-library by DOI, then by a PDF's file name being an entry's key. The library
-is only read, never written.
+library by DOI, then by a PDF's file name being an entry's key. With several
+libraries (--bibtex repeated, or `libraries` in the user's config) they are
+searched in the order given and the first that has the source's entry wins.
+A library is only read, never written.
 
 A wrong match files a source as another paper, so every match made from the
 file alone is checked: the entry's title must be printed near the start of
@@ -26,6 +28,7 @@ from crucible.ingest import (
 class Match:
     entry: bibtex.Entry | None
     why: str   # what matched, or why nothing did
+    library: str = ""   # the name of the library the entry is from
 
 
 def _fold(key: str) -> str:
@@ -60,6 +63,12 @@ class BibLibrary:
         `doi` and `key` are what the user gave for the file, and are taken
         at their word; a key that no entry has is just the key to use.
         """
+        found = self._match(path, source_type, text, doi=doi, key=key)
+        found.library = self.name
+        return found
+
+    def _match(self, path: Path, source_type: str, text: str,
+               doi: str | None = None, key: str | None = None) -> Match:
         if key is not None:
             chosen = [e for e in self._with_key(key) if e.key == key]
             if len(chosen) == 1:
@@ -107,3 +116,31 @@ class BibLibrary:
         if path.suffix.lower() == ".pdf":
             return _title_on_first_page(entry.get("title") or "", text)
         return _page_declares_doi(path, doi)
+
+
+class LibrarySet:
+    """Several libraries, searched in order: the first with an entry wins."""
+
+    def __init__(self, libraries: list[BibLibrary]):
+        self.libraries = libraries
+        self.name = ", ".join(lib.name for lib in libraries)
+
+    @property
+    def malformed(self) -> int:
+        return sum(lib.malformed for lib in self.libraries)
+
+    def match(self, path: Path, source_type: str, text: str,
+              doi: str | None = None, key: str | None = None) -> Match:
+        misses: list[Match] = []
+        for lib in self.libraries:
+            found = lib.match(path, source_type, text, doi=doi, key=key)
+            if found.entry is not None:
+                return found
+            misses.append(found)
+        if len(misses) == 1:
+            return misses[0]
+        # The same reason from every library is said once.
+        reasons = {m.why for m in misses}
+        if len(reasons) == 1:
+            return Match(None, misses[0].why)
+        return Match(None, "; ".join(f"{m.library}: {m.why}" for m in misses))

@@ -99,14 +99,15 @@ several.
 | =--date TEXT= | ISO date (default: today) |
 | =-a=, =--author TEXT= | Author(s), repeatable |
 | =--doi TEXT= | DOI for the source |
-| =--bibtex TEXT= | Full BibTeX entry, or =@file.bib=: one entry, or a library to look sources up in |
+| =--bibtex TEXT= | Full BibTeX entry, or =@file.bib=: one entry, or a library to look sources up in; repeat for several libraries |
+| =--no-libraries= | Don't use the libraries the user config names |
 | =--key KEY= | Cite key to use instead of a generated one |
 | =--keep-key= | Use the =--bibtex= entry's own cite key |
 | =--link= | Store a symlink to the file instead of a copy (external sources) |
 | =--restore= | The file is the missing stored copy of the source with its name |
 | =-f=, =--filename TEXT= | Filename for stdin input |
 | =--distill= | Then distill the new sources (see =crucible distill=) |
-| =--agent TEXT= | The agent =--distill= runs (default: claude, or =$CRUCIBLE_AGENT=) |
+| =--agent TEXT= | The agent =--distill= runs (default: =$CRUCIBLE_AGENT=, the user config's =agent=, else claude) |
 
 Examples:
 
@@ -122,6 +123,7 @@ crucible ingest paper.pdf --bibtex @paper.bib
 crucible ingest paper.pdf --bibtex @paper.bib --keep-key
 crucible ingest paper.pdf --key smith-2024-deep-learning
 crucible ingest "papers/*.pdf" --bibtex @library.bib --keep-key
+crucible ingest "papers/*.pdf" --bibtex @mine.bib --bibtex @group.bib
 crucible ingest ~/papers/*.pdf --link
 #+END_SRC
 
@@ -162,6 +164,13 @@ prints what each source matched and why; a source that matches nothing, or
 several entries, is ingested as usual with a warning. To choose the entry
 yourself, pass =--key= with the entry's key. The library is never changed.
 
+Repeat =--bibtex @file.bib= to look sources up in several libraries. They
+are searched in the order given, and the first library with an entry for
+the source wins, so put the one you trust most first. A library that
+cannot be found is an error. Libraries you always use can go in your user
+config (see below); =--bibtex= replaces them for one run, and
+=--no-libraries= turns them off.
+
 =@string= macros that an entry uses (=journal = jacs=) are written out in the
 copy, since =references.bib= does not define them.
 
@@ -195,7 +204,27 @@ cite_key_format = "org-ref"   # or "default"
 These are the keys Emacs generates with the =bibtex-autokey= settings in
 org-ref's README, except that they are always ASCII. The setting applies to
 sources ingested from then on; existing keys do not change, and =crucible
-record= has its own keys.
+record= has its own keys. Your user config can set =cite_key_format= for
+every project that does not set its own; the project's setting always wins.
+
+*User configuration.* Your own defaults for every project go in
+=~/.config/crucible/config.toml= (or =$XDG_CONFIG_HOME/crucible/config.toml=;
+set =$CRUCIBLE_CONFIG= to use another file). It is not part of any project
+and is not committed:
+
+#+BEGIN_SRC toml
+cite_key_format = "org-ref"     # for projects whose config.toml does not set it
+libraries = ["~/literature/main.bib", "~/literature/group.bib"]
+agent = "codex"                 # the default for distill and ingest --distill
+#+END_SRC
+
+- =libraries= are looked up, in order, by every ingest that has no
+  =--bibtex=, as if each were passed with =--bibtex @file.bib=. A single
+  path may be given as a string. =--keep-key= keeps the matched entry's key.
+- =agent= is used when neither =--agent= nor =$CRUCIBLE_AGENT= names one.
+- A setting crucible does not know, or a bad value, is an error that names
+  the file, as in the project's =config.toml=. The project file holds only
+  =cite_key_format=, the one setting everyone who shares a wiki must agree on.
 
 Authors and a full date given on the
 command line are added to the entry when it lacks them.
@@ -287,7 +316,7 @@ crucible distill [SOURCES...] [--all] [--agent AGENT] [-n] [-y] [--timeout SECON
 | Option | Description |
 |----------------+------------------------------------------------|
 | =--all= | Every source =crucible undigested= lists |
-| =--agent TEXT= | =claude=, =codex=, =gemini= or a command template (default: claude, or =$CRUCIBLE_AGENT=) |
+| =--agent TEXT= | =claude=, =codex=, =gemini= or a command template (default: =$CRUCIBLE_AGENT=, the user config's =agent=, else claude) |
 | =-n=, =--dry-run= | Show the sources and prompts without running the agent |
 | =-y=, =--yes= | Don't ask before distilling several sources |
 | =--timeout= | Give up on a source after this many seconds |
